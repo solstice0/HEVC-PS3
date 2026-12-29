@@ -241,9 +241,9 @@ cc_patch_const(rsx_fp_t *rfp, const rsxProgramConst *c, const float v[4])
   if(rfp == NULL || c == NULL || rfp->rfp_binary == NULL || rfp->rfp_ucode_size == 0)
     return 0;
 
-  const rsxConstOffsetTable *t =
-    (const rsxConstOffsetTable *)((const uint8_t *)rfp->rfp_binary + c->index);
-  if(t->num > 4096)
+  u32 num = 0;
+  const u32 *offsets = rsxFragmentProgramGetConstOffsets(rfp->rfp_binary, c, &num);
+  if(offsets == NULL || num == 0 || num > 4096)
     return 0;
 
   uint32_t w[4];
@@ -255,8 +255,8 @@ cc_patch_const(rsx_fp_t *rfp, const rsxProgramConst *c, const float v[4])
 
   uint8_t *base = rsx_to_ppu(rfp->rfp_rsx_location);
   int changed = 0;
-  for(uint32_t i = 0; i < t->num; i++) {
-    uint32_t off = t->offset[i];
+  for(u32 i = 0; i < num; i++) {
+    uint32_t off = offsets[i];
     if(off + 16 > rfp->rfp_ucode_size)
       continue;
     if(memcmp(base + off, w, 16) != 0) {
