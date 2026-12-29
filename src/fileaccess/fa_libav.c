@@ -118,6 +118,7 @@ static const struct {
   { "audio/x-mpeg", "mp3" },
   { "audio/mpeg", "mp3" },
   { "application/ogg", "ogg" },
+  { "video/ogg", "ogg" },
   { "audio/aac", "aac" },
   { "audio/aacp", "aac" },
   { "audio/dts", "dts" },

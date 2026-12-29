@@ -19,7 +19,7 @@ FFMPEG_BUILD_DIR = $(BUILDDIR)/ffmpeg/build
 AUDIO_DECODERS = aac,aac_latm,mp3,mp3float,mp2,mp1,ac3,eac3,dca,truehd,mlp,flac,alac,wavpack,ape,tak,tta,shorten,vorbis,opus,wmav1,wmav2,wmapro,wmalossless,wmavoice,atrac1,atrac3,atrac3p,cook,ra_144,ra_288,pcm_s16le,pcm_s16be,pcm_u16le,pcm_u16be,pcm_s24le,pcm_s24be,pcm_u24le,pcm_u24be,pcm_s32le,pcm_s32be,pcm_u32le,pcm_u32be,pcm_f32le,pcm_f32be,pcm_s8,pcm_u8,pcm_alaw,pcm_mulaw,pcm_bluray,pcm_dvd,adpcm_ms,adpcm_ima_wav,adpcm_ima_qt,adpcm_adx
 
 # Software Video & Image Decoders (including modern HEVC, AV1, VP8, and VP9)
-VIDEO_DECODERS = h264,mpeg2video,mpeg1video,mpeg4,vp8,vp9,mjpeg,png,flv,dvvideo,wmv1,wmv2,wmv3,vc1,gif,webp,tiff,bmp,dds,hevc,av1
+VIDEO_DECODERS = h264,mpeg2video,mpeg1video,mpeg4,vp8,vp9,mjpeg,png,flv,dvvideo,wmv1,wmv2,wmv3,vc1,gif,webp,tiff,bmp,dds,hevc,av1,theora,cinepak
 
 # Software Subtitle Decoders
 SUBTITLE_DECODERS = pgssub,dvdsub
