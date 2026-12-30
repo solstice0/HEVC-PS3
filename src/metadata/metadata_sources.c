@@ -105,8 +105,8 @@ metadata_add_source(const char *name, const char *description,
   void *db = metadb_get();
   int rc;
   int id = METADATA_PERMANENT_ERROR;
-  /* Metadata sources default to disabled to prevent unsolicited internet scrapers */
-  int enabled = 0;
+  /* Enable TMDB and TVDB metadata lookup by default; leave other sources (e.g. last.fm) off */
+  int enabled = (!strcmp(name, "tmdb") || !strcmp(name, "tvdb")) ? 1 : 0;
   sqlite3_stmt *stmt;
 
  again:
