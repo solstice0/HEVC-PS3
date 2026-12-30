@@ -208,10 +208,6 @@ SRCS-${CONFIG_EMU_THREAD_SPECIFICS} += src/arch/emu_thread_specifics.c
 
 
 
-SRCS-$(CONFIG_WEBPOPUP) += src/ui/webpopup.c
-
-SRCS-$(CONFIG_USAGEREPORT) += src/usage.c
-
 SRCS-$(CONFIG_PLAYQUEUE) += src/playqueue.c
 
 SRCS-$(CONFIG_HTTPSERVER) += src/prop/prop_http.c
@@ -228,8 +224,6 @@ SRCS +=	src/image/image.c \
 	src/image/vector.c \
 	src/image/image_decoder_libav.c \
 	src/image/dominantcolor.c \
-
-SRCS-${CONFIG_LIBJPEG} += src/image/libjpeg.c
 
 ##############################################################
 # Misc support
@@ -372,8 +366,6 @@ SRCS += 		src/api/xmlrpc.c \
 SRCS-$(CONFIG_HTTPSERVER) += \
 	src/api/httpcontrol.c \
 	src/api/screenshot.c \
-
-SRCS-$(CONFIG_AIRPLAY) += src/api/airplay.c
 
 SRCS-$(CONFIG_STPP) += src/api/stpp.c
 
