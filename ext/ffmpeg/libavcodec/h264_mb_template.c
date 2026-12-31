@@ -150,6 +150,8 @@ static av_noinline void FUNC(hl_decode_mb)(const H264Context *h, H264SliceContex
             }
         }
     } else {
+        const int do_prof = PIXEL_SHIFT && ff_h264_ppc_prof.enabled;
+        uint64_t pt0 = do_prof ? h264_mb_read_tb() : 0;
         if (IS_INTRA(mb_type)) {
             if (sl->deblocking_filter)
                 xchg_mb_border(h, sl, dest_y, dest_cb, dest_cr, linesize,
@@ -167,6 +169,10 @@ static av_noinline void FUNC(hl_decode_mb)(const H264Context *h, H264SliceContex
             if (sl->deblocking_filter)
                 xchg_mb_border(h, sl, dest_y, dest_cb, dest_cr, linesize,
                                uvlinesize, 0, 0, SIMPLE, PIXEL_SHIFT);
+            if (do_prof) {
+                ff_h264_ppc_prof.intra_tb += h264_mb_read_tb() - pt0;
+                ff_h264_ppc_prof.intra_mbs++;
+            }
         } else {
             if (chroma422) {
                 FUNC(hl_motion_422)(h, sl, dest_y, dest_cb, dest_cr,
@@ -185,8 +191,11 @@ static av_noinline void FUNC(hl_decode_mb)(const H264Context *h, H264SliceContex
                               h->h264dsp.weight_pixels_tab,
                               h->h264dsp.biweight_pixels_tab);
             }
+            if (do_prof)
+                ff_h264_ppc_prof.mc_tb += h264_mb_read_tb() - pt0;
         }
 
+        uint64_t it0 = do_prof ? h264_mb_read_tb() : 0;
         hl_decode_mb_idct_luma(h, sl, mb_type, SIMPLE, transform_bypass,
                                PIXEL_SHIFT, block_offset, linesize, dest_y, 0);
 
@@ -244,6 +253,8 @@ static av_noinline void FUNC(hl_decode_mb)(const H264Context *h, H264SliceContex
                                      sl->non_zero_count_cache);
             }
         }
+        if (do_prof)
+            ff_h264_ppc_prof.idct_tb += h264_mb_read_tb() - it0;
     }
 }
 

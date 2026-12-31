@@ -707,6 +707,22 @@ $(BUILDDIR)/src/arch/ps3/ps3_hevc_spu_bin.o: src/arch/ps3/ps3_hevc_spu_bin.S $(B
 	@mkdir -p $(dir $@)
 	$(CC) -mcpu=cell -mminimal-toc -Wa,-I$(BUILDDIR) -c -o $@ $(C)/$<
 
+SPU_H264_SRCS := src/arch/ps3/spu_h264/main.c \
+	src/arch/ps3/spu_h264/h264_spu_recon.c \
+	src/arch/ps3/spu_h264/h264_spu_pack.c
+SPU_H264_HDRS := src/arch/ps3/spu_h264/h264_spu_job.h \
+	src/arch/ps3/spu_hevc/spu_dma.h
+SPU_H264_CFLAGS := -Wall -Wextra -Werror -std=gnu99 -I$(PS3DEV)/spu/include -I$(C)/src/arch/ps3/spu_h264
+
+$(BUILDDIR)/spu_h264.elf: $(SPU_H264_SRCS) $(SPU_H264_HDRS) Makefile
+	@mkdir -p $(dir $@)
+	$(SPU_CC) -O3 $(SPU_H264_CFLAGS) $(addprefix $(C)/,$(SPU_H264_SRCS)) -L$(PS3DEV)/spu/lib -lsputhread -o $@.unstripped
+	$(SPU_STRIP) -s -o $@ $@.unstripped
+
+$(BUILDDIR)/src/arch/ps3/ps3_h264_spu_bin.o: src/arch/ps3/ps3_h264_spu_bin.S $(BUILDDIR)/spu_h264.elf Makefile
+	@mkdir -p $(dir $@)
+	$(CC) -mcpu=cell -mminimal-toc -Wa,-I$(BUILDDIR) -c -o $@ $(C)/$<
+
 
 ifeq ($(CONFIG_POLARSSL), yes)
 CFLAGS_com += -Iext/polarssl-1.3/include
@@ -835,6 +851,9 @@ SRCS += src/arch/ps3/ps3_main.c \
 	src/arch/ps3/ps3_vdec.c \
 	src/arch/ps3/ps3_hevc_spu.c \
 	src/arch/ps3/ps3_hevc.c \
+	src/arch/ps3/ps3_h264_spu.c \
+	src/arch/ps3/ps3_h264.c \
+	src/arch/ps3/ps3_h264_spu_bin.S \
 	src/arch/ps3/ps3_hevc_spu_bin.S \
 	src/arch/ps3/ps3_audio.c \
 	src/arch/ps3/ps3_tlsf.c \

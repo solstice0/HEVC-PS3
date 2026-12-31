@@ -1156,3 +1156,13 @@ const FFCodec ff_h264_decoder = {
     .p.profiles            = NULL_IF_CONFIG_SMALL(ff_h264_profiles),
     .p.priv_class          = &h264_class,
 };
+
+void ff_ps3_h264_attach(AVCodecContext *avctx, void *recon_cb, void *rec_buf_cb, void *opaque)
+{
+    if (!avctx || !avctx->priv_data)
+        return;
+    H264Context *h = avctx->priv_data;
+    h->ps3_recon_cb     = recon_cb;
+    h->ps3_rec_buf_cb   = rec_buf_cb;
+    h->ps3_recon_opaque = opaque;
+}

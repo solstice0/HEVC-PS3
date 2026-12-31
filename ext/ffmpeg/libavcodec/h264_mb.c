@@ -37,6 +37,32 @@
 #include "rectangle.h"
 #include "threadframe.h"
 
+typedef struct {
+    uint64_t slice_tb;
+    uint64_t cabac_tb;
+    uint64_t recon_tb;
+    uint64_t deblock_tb;
+    uint64_t mc_tb;
+    uint64_t intra_tb;
+    uint64_t idct_tb;
+    uint32_t mbs;
+    uint32_t intra_mbs;
+    uint32_t enabled;
+} ff_h264_ppc_prof_t;
+
+extern ff_h264_ppc_prof_t ff_h264_ppc_prof;
+
+static inline uint64_t h264_mb_read_tb(void)
+{
+#if defined(__powerpc64__) || defined(__PPU__)
+    uint64_t ret;
+    __asm__ volatile ("mftb %0" : "=r"(ret));
+    return ret;
+#else
+    return 0;
+#endif
+}
+
 static inline int get_lowest_part_list_y(H264SliceContext *sl,
                                          int n, int height, int y_offset, int list)
 {
