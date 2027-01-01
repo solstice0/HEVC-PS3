@@ -28,13 +28,13 @@ endif
 export PSL1GHT	?= $(PS3DEV)
 export PATH	:= $(PS3DEV)/bin:$(PS3DEV)/ppu/bin:$(PATH)
 
-TITLE		:= Movian HEVC
+TITLE		:= Movian MOD
 APPID		:= HTSS00005
 CONTENTID	:= UP0001-$(APPID)_00-0000000000000000
 APPNAME		:= movian
-APPNAMEUSER	:= Movian HEVC
+APPNAMEUSER	:= Movian MOD
 APPVER		?= 1.0
-PKGNAME		?= movian-hevc
+PKGNAME		?= movian-mod
 ICON0		:= $(CURDIR)/support/ps3icon.png
 SFOXML		:= $(CURDIR)/support/sfo.xml
 

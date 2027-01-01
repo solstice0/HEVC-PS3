@@ -9,7 +9,7 @@
 #define PLATFORM_PS3 1
 #define CONFIGURE_ARGS "ps3dev-monolithic"
 #define APPNAME "movian"
-#define APPNAMEUSER "Movian HEVC"
+#define APPNAMEUSER "Movian MOD"
 #define APPID "HTSS00005"
 
 /* Defunct network endpoints neutralized */
