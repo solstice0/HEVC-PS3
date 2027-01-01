@@ -2054,7 +2054,7 @@ uint32_t h264_spu_pix_rows(const h264_spu_job_t *j)
       /* Record bottom neighbor info + optional colocated DPB fields */
       pix_mb_bot_t *bo = &ls_bot_out[buf_cur][slot_cur];
       for (int l = 0; l < 2; l++) {
-        memcpy(bo->mv[l],    &ls_mbi_cur.mv[l][12], 32u);
+        memcpy(bo->mv[l],    &ls_mbi_cur.mv[l][12], 16u);
         memcpy(bo->refid[l], &ls_mbi_cur.refid[l][12], 8u);
         memcpy(bo->ref[l],   &ls_mbi_cur.ref[l][12], 4u);
       }
