@@ -1758,11 +1758,11 @@ stpp_netif_update(const struct netif *ni)
 }
 
 /**
- * @brief Synchronize the HTTP server socket state with remote control preferences.
+ * @brief Synchronize the HTTP server socket state with remote control and UPnP preferences.
  *
- * @details Checks if either companion app remote control (STPP) or direct browser-based
- *          web control is enabled. If either is active, ensures the HTTP server is listening.
- *          If both are disabled, tears down the listening socket to ensure zero open ports.
+ * @details Checks if companion app remote control (STPP), browser-based web control,
+ *          or UPnP/DLNA is enabled. If any is active, ensures the HTTP server is listening.
+ *          If all are disabled, tears down the listening socket to ensure zero open ports.
  *
  * @return void
  * @complexity O(1) socket configuration update.
@@ -1770,7 +1770,8 @@ stpp_netif_update(const struct netif *ni)
 static void
 stpp_update_server(void)
 {
-  http_server_set_enabled(stpp_controllee || stpp_webcontrol);
+  http_server_set_enabled(stpp_controllee || stpp_webcontrol ||
+                          (ENABLE_UPNP && !gconf.disable_upnp));
 }
 
 /**

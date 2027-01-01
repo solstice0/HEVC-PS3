@@ -325,8 +325,8 @@ main_init(void)
 
   gconf.exit_code = 1;
 
-  /* UPnP renderer and SSDP multicast discovery disabled by default for privacy */
-  gconf.disable_upnp = 1;
+  /* Enable UPnP/DLNA renderer and SSDP multicast discovery by default */
+  gconf.disable_upnp = 0;
 
   unicode_init();
 
