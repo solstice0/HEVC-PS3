@@ -668,6 +668,7 @@ SRCS-$(CONFIG_POLARSSL) += \
 ${BUILDDIR}/ext/polarssl-1.3/library/%.o : CFLAGS = -Wall ${OPTFLAGS_O3}
 ${BUILDDIR}/src/image/%.o : CFLAGS = ${CFLAGS_std} ${OPTFLAGS_O3}
 ${BUILDDIR}/src/arch/ps3/ps3_audio.o : CFLAGS = ${CFLAGS_std} ${OPTFLAGS_O3}
+${BUILDDIR}/src/arch/ps3/tee_vp9/%.o : CFLAGS = -Wall -std=gnu99 ${OPTFLAGS} -fno-strict-aliasing -fno-lto
 ${BUILDDIR}/src/arch/ps3/%.o : CFLAGS += -fno-lto
 
 SPU_CC       := $(PS3DEV)/spu/bin/spu-gcc
@@ -870,6 +871,10 @@ SRCS += src/arch/ps3/ps3_main.c \
 	src/arch/ps3/ps3_hevc.c \
 	src/arch/ps3/ps3_h264_spu.c \
 	src/arch/ps3/ps3_h264.c \
+	src/arch/ps3/ps3_vp9.c \
+	src/arch/ps3/tee_vp9/tee_vp9.c \
+	src/arch/ps3/tee_vp9/tv9_plat_ps3.c \
+	src/arch/ps3/tee_vp9/tv9_spu_images.c \
 	src/arch/ps3/ps3_h264_spu_bin.S \
 	src/arch/ps3/ps3_h264_cabac_bin.S \
 	src/arch/ps3/ps3_hevc_spu_bin.S \

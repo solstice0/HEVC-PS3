@@ -967,6 +967,9 @@ be_file_playvideo_fh(const char *url, media_pipe_t *mp,
           if(par->codec_id == AV_CODEC_ID_HEVC && cwvec[i]->mc_accelerated) {
             notify_add(mp->mp_prop_notifications, NOTIFY_INFO, NULL, 6,
                        _("Cell-H265: SPU + AltiVec + RSX acceleration active"));
+          } else if(par->codec_id == AV_CODEC_ID_VP9 && cwvec[i]->mc_accelerated) {
+            notify_add(mp->mp_prop_notifications, NOTIFY_INFO, NULL, 6,
+                       _("Cell-VP9: SPU acceleration active"));
           } else if(par->codec_id == AV_CODEC_ID_AV1 ||
              par->codec_id == AV_CODEC_ID_HEVC ||
              par->codec_id == AV_CODEC_ID_VP9 ||
