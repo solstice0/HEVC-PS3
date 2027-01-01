@@ -33,8 +33,9 @@
 
 /* ---------- Local Store Arenas ---------- */
 
-#define H264_LS_STRIDE_Y  40   /* uint16_t: [0]=left, [1..16]=MB, [17..32]=top-right */
-#define H264_LS_STRIDE_C  16   /* uint16_t: [0]=left, [1..8]=MB */
+#define H264_LS_STRIDE_Y  48   /* uint16_t (96B, 16B aligned): [7]=left, [8..23]=MB, [24..39]=top-right */
+#define H264_LS_STRIDE_C  24   /* uint16_t (48B, 16B aligned): [7]=left, [8..15]=MB */
+#define H264_LS_ORIG_X    8    /* MB pixel x=0 starts at column 8 (16-byte aligned!) */
 #define H264_REC_CHUNK    8192u
 #define H264_REF_Y_STRIDE 32   /* uint16_t (64 bytes): up to 21 samples + DMA align */
 #define H264_REF_C_STRIDE 16   /* uint16_t (32 bytes): up to 9 samples + DMA align */
@@ -68,18 +69,21 @@ static h264_spu_row_entry_t ls_row_tab[H264_MAX_MB_H] __attribute__((aligned(128
 /* Shared scratch arenas (pack aliases rec_buf to keep total LS tiny) */
 uint8_t h264_spu_rec_buf[2][H264_REC_CHUNK] __attribute__((aligned(128)));
 
-static uint16_t ls_y[17][H264_LS_STRIDE_Y] __attribute__((aligned(16)));
-static uint16_t ls_cb[9][H264_LS_STRIDE_C] __attribute__((aligned(16)));
-static uint16_t ls_cr[9][H264_LS_STRIDE_C] __attribute__((aligned(16)));
+static uint16_t ls_y[17][H264_LS_STRIDE_Y] __attribute__((aligned(128)));
+static uint16_t ls_cb[9][H264_LS_STRIDE_C] __attribute__((aligned(128)));
+static uint16_t ls_cr[9][H264_LS_STRIDE_C] __attribute__((aligned(128)));
 
 static uint16_t ls_tmp_y[16][16] __attribute__((aligned(16)));
 static uint16_t ls_tmp_cb[8][8]  __attribute__((aligned(16)));
 static uint16_t ls_tmp_cr[8][8]  __attribute__((aligned(16)));
 
-static uint16_t ls_ref_y[22][H264_REF_Y_STRIDE] __attribute__((aligned(16)));
-static uint16_t ls_ref_c[2][10][H264_REF_C_STRIDE] __attribute__((aligned(16)));
-static uint8_t  ls_dma_tmp[2][24 * 80] __attribute__((aligned(16)));
-static mfc_list_element_t ls_get_lst[32] __attribute__((aligned(16)));
+/* Extra +1 row guarantees unaligned vec_ushort8 loads never touch outside buffer */
+static uint16_t ls_ref_y[2][23][H264_REF_Y_STRIDE] __attribute__((aligned(16)));
+static uint16_t ls_ref_c[2][2][11][H264_REF_C_STRIDE] __attribute__((aligned(16)));
+static uint16_t ls_ref_dma_y[2][23][H264_REF_Y_STRIDE] __attribute__((aligned(16)));
+static uint16_t ls_ref_dma_c[2][2][11][H264_REF_C_STRIDE] __attribute__((aligned(16)));
+static mfc_list_element_t ls_get_lst_y[2][24] __attribute__((aligned(16)));
+static mfc_list_element_t ls_get_lst_c[2][2][12] __attribute__((aligned(16)));
 static mfc_list_element_t ls_put_lst[2][H264_OUT_BATCH][32] __attribute__((aligned(16)));
 
 typedef struct h264_out_mb {
@@ -95,88 +99,92 @@ static uint32_t ls_prog_rd[32] __attribute__((aligned(128)));
 static uint16_t ls_left_y[16] __attribute__((aligned(16)));
 static uint16_t ls_left_cb[8] __attribute__((aligned(16)));
 static uint16_t ls_left_cr[8] __attribute__((aligned(16)));
-static uint16_t ls_top_scr[64] __attribute__((aligned(16)));
+static uint16_t ls_top_scr[3][64] __attribute__((aligned(16)));
 
 static int16_t  ls_hv_tmp[21][16] __attribute__((aligned(16)));
-static int32_t  ls_idct_tmp[64] __attribute__((aligned(16)));
 static int32_t  ls_coeff_buf[64] __attribute__((aligned(16)));
 
 /* ---------- SPU DMA Helpers ---------- */
 
-#define TAG_REC0  1
-#define TAG_REC1  2
-#define TAG_REF   3
-#define TAG_PUT0  4
-#define TAG_PUT1  5
-#define TAG_TOP   6
-#define TAG_PROG  7
+#define TAG_REC0    1
+#define TAG_REC1    2
+#define TAG_REF_Y0  3
+#define TAG_PUT0    4
+#define TAG_PUT1    5
+#define TAG_TOP     6
+#define TAG_PROG    7
+#define TAG_REF_C0  8
+#define TAG_REF_Y1  9
+#define TAG_REF_C1  10
 
-/* Fetch a rectangular uint16_t patch [rx0..rx0+rw-1] x [ry0..ry0+rh-1] clamped to [0..pw-1]x[0..ph-1] */
-static void fetch_patch_u16(uint16_t *dst, int dst_stride,
-                            uint64_t plane_ea, int32_t plane_ls,
-                            int pw, int ph, int rx0, int ry0, int rw, int rh)
+typedef struct ref_patch {
+  const uint16_t *src;
+  int             stride;
+  int             tag; /* >=0 if async mfc_getl is in flight, -1 if ready */
+} ref_patch_t;
+
+/* Start fetching a uint16_t patch; fast path streams directly into dma_buf without wait or copy */
+static void start_fetch_patch_u16(ref_patch_t *rp,
+                                  uint16_t *dma_buf, uint16_t *clamp_buf, int buf_stride,
+                                  mfc_list_element_t *lst, uint32_t tag,
+                                  uint64_t plane_ea, int32_t plane_ls,
+                                  int pw, int ph, int rx0, int ry0, int rw, int rh,
+                                  int pad_l, int pad_t)
 {
   const int rx1 = rx0 + rw - 1;
   const int ry1 = ry0 + rh - 1;
 
   if (rx0 >= 0 && ry0 >= 0 && rx1 < pw && ry1 < ph) {
-    /* Fast path: strictly inside visible frame -> single mfc_getl with 16B aligned rows */
     int byte_x0 = rx0 * 2;
     int byte_x1 = (rx1 + 1) * 2;
     int al_x0   = byte_x0 & ~15;
     int al_x1   = (byte_x1 + 15) & ~15;
     uint32_t row_bytes = (uint32_t)(al_x1 - al_x0);
     int skip_px = (byte_x0 - al_x0) >> 1;
-
     uint64_t row_ea0 = plane_ea + (int64_t)ry0 * plane_ls + (uint32_t)al_x0;
 
-    /* mfc_getl packs rows contiguously by row_bytes, so stage via ls_dma_tmp[0] */
     if (((row_ea0 & 15u) == 0u) && ((plane_ls & 15) == 0) &&
-        ((size_t)rh * (size_t)row_bytes <= sizeof(ls_dma_tmp[0]))) {
+        row_bytes <= (uint32_t)buf_stride * 2u) {
       for (int y = 0; y < rh; y++) {
-        ls_get_lst[y].notify = 0;
-        ls_get_lst[y].size   = row_bytes;
-        ls_get_lst[y].eal    = (uint32_t)(row_ea0 + (int64_t)y * plane_ls);
+        lst[y].notify = 0;
+        lst[y].size   = row_bytes;
+        lst[y].eal    = (uint32_t)(row_ea0 + (int64_t)y * plane_ls);
       }
-      mfc_getl(ls_dma_tmp[0], row_ea0, ls_get_lst, (uint32_t)rh * sizeof(mfc_list_element_t), TAG_REF, 0, 0);
-      spu_dma_wait(TAG_REF);
-      for (int y = 0; y < rh; y++) {
-        const uint16_t *sp = (const uint16_t *)(const void *)(ls_dma_tmp[0] + y * (int)row_bytes) + skip_px;
-        memcpy(dst + y * dst_stride, sp, (size_t)rw * 2u);
-      }
+      mfc_getl(dma_buf, row_ea0, lst, (uint32_t)rh * sizeof(mfc_list_element_t), tag, 0, 0);
+      int dma_stride = (int)(row_bytes >> 1);
+      rp->src    = dma_buf + pad_t * dma_stride + skip_px + pad_l;
+      rp->stride = dma_stride;
+      rp->tag    = (int)tag;
       return;
     }
   }
 
-  /* Edge-clamped path: fetch clamped span once per unique clamped row */
+  /* Edge-clamped fallback: wait only on this tag if chroma sibling shares it */
+  spu_dma_wait(tag);
   int cx0 = h264_clamp(rx0, 0, pw - 1);
   int cx1 = h264_clamp(rx1, 0, pw - 1);
-  int cw  = cx1 - cx0 + 1;
   int byte_x0 = cx0 * 2;
   int byte_x1 = (cx1 + 1) * 2;
   int al_x0   = byte_x0 & ~15;
-  int al_x1   = (byte_x1 + 15) & ~15;
-  uint32_t row_bytes = (uint32_t)(al_x1 - al_x0);
-  int skip_px = (byte_x0 - al_x0) >> 1;
 
   for (int y = 0; y < rh; y++) {
     int cy = h264_clamp(ry0 + y, 0, ph - 1);
     if (y > 0 && cy == h264_clamp(ry0 + y - 1, 0, ph - 1)) {
-      memcpy(dst + y * dst_stride, dst + (y - 1) * dst_stride, (size_t)rw * 2u);
+      memcpy(clamp_buf + y * buf_stride, clamp_buf + (y - 1) * buf_stride, (size_t)rw * 2u);
       continue;
     }
     uint64_t ea = plane_ea + (int64_t)cy * plane_ls + (uint32_t)al_x0;
-    uint8_t *raw = spu_dma_get_unaligned(ls_dma_tmp[0], ea, (uint32_t)(byte_x1 - al_x0), TAG_REF);
+    uint8_t *raw = spu_dma_get_unaligned((uint8_t *)dma_buf, ea, (uint32_t)(byte_x1 - al_x0), tag);
     const uint16_t *sp = (const uint16_t *)(const void *)(raw + (byte_x0 - al_x0));
-    (void)row_bytes;
-    (void)skip_px;
-    (void)cw;
-    uint16_t *dp = dst + y * dst_stride;
+    uint16_t *dp = clamp_buf + y * buf_stride;
     for (int x = 0; x < rw; x++) {
       int cx = h264_clamp(rx0 + x, 0, pw - 1) - cx0;
       dp[x] = sp[cx];
     }
   }
+  rp->src    = clamp_buf + pad_t * buf_stride + pad_l;
+  rp->stride = buf_stride;
+  rp->tag    = -1;
 }
 
 /* Streaming record reader over main memory row slice */
@@ -356,6 +364,124 @@ static void rr_read(rec_reader_t *rr, void *dst, uint32_t n)
 
 #endif /* __SPU__ */
 
+#ifdef __SPU__
+
+/* ---------- SPU SIMD Vector Helpers ---------- */
+
+static inline vec_ushort8 load_u16x8(const uint16_t *p)
+{
+  uintptr_t a = (uintptr_t)p;
+  const vec_uchar16 *ap = (const vec_uchar16 *)(a & ~(uintptr_t)15u);
+  const vec_uchar16 iota = { 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 };
+  uint16_t b = (uint16_t)(a & 15u);
+  vec_uchar16 pat = (vec_uchar16)spu_add((vec_ushort8)iota, spu_splats((uint16_t)(b * 0x0101u)));
+  return (vec_ushort8)spu_shuffle(ap[0], ap[1], pat);
+}
+
+static inline vec_ushort8 load_u16x4(const uint16_t *p)
+{
+  const vec_ushort8 *ap = (const vec_ushort8 *)((uintptr_t)p & ~(uintptr_t)15u);
+  if (((uintptr_t)p & 15u) == 0u)
+    return *ap;
+  return (vec_ushort8)spu_slqwbyte((vec_uchar16)(*ap), 8);
+}
+
+static inline void store_u16x4(uint16_t *d, vec_ushort8 v)
+{
+  vec_ushort8 *ap = (vec_ushort8 *)((uintptr_t)d & ~(uintptr_t)15u);
+  if (((uintptr_t)d & 15u) == 0u) {
+    const vec_uchar16 m_lo = { 0,0,0,0,0,0,0,0, 0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff };
+    *ap = spu_sel(v, *ap, (vec_ushort8)m_lo);
+  } else {
+    const vec_uchar16 m_hi = { 0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff, 0,0,0,0,0,0,0,0 };
+    const vec_uchar16 p_hi = { 16,17,18,19,20,21,22,23, 0,1,2,3,4,5,6,7 };
+    *ap = spu_sel((vec_ushort8)spu_shuffle((vec_uchar16)v, (vec_uchar16)v, p_hi), *ap, (vec_ushort8)m_hi);
+  }
+}
+
+static inline vec_ushort8 pack_eo_u16(vec_int4 ve, vec_int4 vo)
+{
+  const vec_uchar16 eo_pat = { 2,3, 18,19, 6,7, 22,23, 10,11, 26,27, 14,15, 30,31 };
+  return (vec_ushort8)spu_shuffle((vec_uchar16)ve, (vec_uchar16)vo, eo_pat);
+}
+
+static inline vec_int4 clamp10_i4(vec_int4 v)
+{
+  const vec_int4 vlo = spu_splats(0);
+  const vec_int4 vhi = spu_splats(1023);
+  v = spu_sel(v, vhi, spu_cmpgt(v, vhi));
+  return spu_sel(v, vlo, spu_cmpgt(vlo, v));
+}
+
+static inline vec_short8 clamp10_s8(vec_short8 v)
+{
+  const vec_short8 vlo = spu_splats((int16_t)0);
+  const vec_short8 vhi = spu_splats((int16_t)1023);
+  v = spu_sel(v, vhi, spu_cmpgt(v, vhi));
+  return spu_sel(v, vlo, spu_cmpgt(vlo, v));
+}
+
+static inline vec_short8 tap6_s8_biased(vec_short8 xB, vec_short8 xA, vec_short8 x0,
+                                          vec_short8 x1, vec_short8 x2, vec_short8 x3)
+{
+  vec_short8 s23 = spu_add(x0, x1);
+  vec_short8 s14 = spu_add(xA, x2);
+  vec_short8 s05 = spu_add(xB, x3);
+  vec_short8 t20 = spu_add(spu_sl(s23, 4), spu_sl(s23, 2));
+  vec_short8 t5  = spu_add(spu_sl(s14, 2), s14);
+  return spu_add(spu_sub(t20, t5), s05);
+}
+
+/* Load 6 consecutive 8-wide windows xB..x3 from 3 aligned loads (3 subs + 5 const shufb) */
+static inline void load_tap6_h_s8(const uint16_t *p, vec_short8 v512,
+                                  vec_short8 *xB, vec_short8 *xA, vec_short8 *x0,
+                                  vec_short8 *x1, vec_short8 *x2, vec_short8 *x3)
+{
+  uintptr_t a = (uintptr_t)p;
+  const vec_uchar16 *ap = (const vec_uchar16 *)(a & ~(uintptr_t)15u);
+  const vec_uchar16 iota = { 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 };
+  uint16_t b = (uint16_t)(a & 15u);
+  vec_uchar16 pat = (vec_uchar16)spu_add((vec_ushort8)iota, spu_splats((uint16_t)(b * 0x0101u)));
+  vec_short8 w0 = spu_sub((vec_short8)ap[0], v512);
+  vec_short8 w1 = spu_sub((vec_short8)ap[1], v512);
+  vec_short8 w2 = spu_sub((vec_short8)ap[2], v512);
+  vec_uchar16 lo = spu_shuffle((vec_uchar16)w0, (vec_uchar16)w1, pat);
+  vec_uchar16 hi = spu_shuffle((vec_uchar16)w1, (vec_uchar16)w2, pat);
+  const vec_uchar16 s2  = { 2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17 };
+  const vec_uchar16 s4  = { 4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19 };
+  const vec_uchar16 s6  = { 6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21 };
+  const vec_uchar16 s8  = { 8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23 };
+  const vec_uchar16 s10 = { 10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25 };
+  *xB = (vec_short8)lo;
+  *xA = (vec_short8)spu_shuffle(lo, hi, s2);
+  *x0 = (vec_short8)spu_shuffle(lo, hi, s4);
+  *x1 = (vec_short8)spu_shuffle(lo, hi, s6);
+  *x2 = (vec_short8)spu_shuffle(lo, hi, s8);
+  *x3 = (vec_short8)spu_shuffle(lo, hi, s10);
+}
+
+static inline vec_ushort8 pack_i32x4_u16(vec_int4 v)
+{
+  const vec_uchar16 pat = { 2,3, 6,7, 10,11, 14,15, 2,3, 6,7, 10,11, 14,15 };
+  return (vec_ushort8)spu_shuffle((vec_uchar16)v, (vec_uchar16)v, pat);
+}
+
+static inline void transpose4x4_i4(vec_int4 *r0, vec_int4 *r1, vec_int4 *r2, vec_int4 *r3)
+{
+  const vec_uchar16 hi = { 0,1,2,3, 16,17,18,19, 4,5,6,7, 20,21,22,23 };
+  const vec_uchar16 lo = { 8,9,10,11, 24,25,26,27, 12,13,14,15, 28,29,30,31 };
+  vec_int4 t0 = (vec_int4)spu_shuffle((vec_uchar16)(*r0), (vec_uchar16)(*r2), hi);
+  vec_int4 t1 = (vec_int4)spu_shuffle((vec_uchar16)(*r0), (vec_uchar16)(*r2), lo);
+  vec_int4 t2 = (vec_int4)spu_shuffle((vec_uchar16)(*r1), (vec_uchar16)(*r3), hi);
+  vec_int4 t3 = (vec_int4)spu_shuffle((vec_uchar16)(*r1), (vec_uchar16)(*r3), lo);
+  *r0 = (vec_int4)spu_shuffle((vec_uchar16)t0, (vec_uchar16)t2, hi);
+  *r1 = (vec_int4)spu_shuffle((vec_uchar16)t0, (vec_uchar16)t2, lo);
+  *r2 = (vec_int4)spu_shuffle((vec_uchar16)t1, (vec_uchar16)t3, hi);
+  *r3 = (vec_int4)spu_shuffle((vec_uchar16)t1, (vec_uchar16)t3, lo);
+}
+
+#endif /* __SPU__ */
+
 /* ---------- 6-tap H.264 QPel Luma MC (bit-exact FFmpeg 10-bit) ---------- */
 
 static inline int32_t tap6_i32(int32_t sB, int32_t sA, int32_t s0,
@@ -368,34 +494,21 @@ static void qpel_h_put(uint16_t *dst, int dst_s, const uint16_t *src, int src_s,
 {
 #ifdef __SPU__
   if ((w & 3) == 0 && w >= 4) {
-    const vec_int4 v20 = spu_splats(20);
-    const vec_int4 v5  = spu_splats(5);
-    const vec_int4 v16 = spu_splats(16);
-    const vec_int4 vlo = spu_splats(0);
-    const vec_int4 vhi = spu_splats(1023);
-    (void)v20; (void)v5;
+    /* Bias s by -512 -> x in [-512,511], tap6(x) in [-26614,26582] fits int16_t exactly */
+    const vec_short8 v512 = spu_splats((int16_t)512);
+    const vec_short8 v16  = spu_splats((int16_t)16);
     for (int y = 0; y < h; y++) {
       const uint16_t *s = src + y * src_s;
       uint16_t *d = dst + y * dst_s;
-      for (int x = 0; x < w; x += 4) {
-        vec_int4 sB = { s[x - 2], s[x - 1], s[x + 0], s[x + 1] };
-        vec_int4 sA = { s[x - 1], s[x + 0], s[x + 1], s[x + 2] };
-        vec_int4 s0 = { s[x + 0], s[x + 1], s[x + 2], s[x + 3] };
-        vec_int4 s1 = { s[x + 1], s[x + 2], s[x + 3], s[x + 4] };
-        vec_int4 s2 = { s[x + 2], s[x + 3], s[x + 4], s[x + 5] };
-        vec_int4 s3 = { s[x + 3], s[x + 4], s[x + 5], s[x + 6] };
-        vec_int4 s23 = spu_add(s0, s1);
-        vec_int4 s14 = spu_add(sA, s2);
-        vec_int4 s05 = spu_add(sB, s3);
-        vec_int4 t20 = spu_add(spu_sl(s23, 4), spu_sl(s23, 2));
-        vec_int4 t5  = spu_add(spu_sl(s14, 2), s14);
-        vec_int4 v   = spu_rlmaska(spu_add(spu_add(spu_sub(t20, t5), s05), v16), -5);
-        v = spu_sel(v, vhi, spu_cmpgt(v, vhi));
-        v = spu_sel(v, vlo, spu_cmpgt(vlo, v));
-        d[x + 0] = (uint16_t)spu_extract(v, 0);
-        d[x + 1] = (uint16_t)spu_extract(v, 1);
-        d[x + 2] = (uint16_t)spu_extract(v, 2);
-        d[x + 3] = (uint16_t)spu_extract(v, 3);
+      for (int x = 0; x < w; x += 8) {
+        vec_short8 xB, xA, x0, x1, x2, x3;
+        load_tap6_h_s8(s + x - 2, v512, &xB, &xA, &x0, &x1, &x2, &x3);
+        vec_short8 t = tap6_s8_biased(xB, xA, x0, x1, x2, x3);
+        vec_short8 v = clamp10_s8(spu_add(spu_rlmaska(spu_add(t, v16), -5), v512));
+        if (x + 8 <= w)
+          *(vec_ushort8 *)(d + x) = (vec_ushort8)v;
+        else
+          store_u16x4(d + x, (vec_ushort8)v);
       }
     }
     return;
@@ -414,31 +527,27 @@ static void qpel_v_put(uint16_t *dst, int dst_s, const uint16_t *src, int src_s,
 {
 #ifdef __SPU__
   if ((w & 3) == 0 && w >= 4) {
-    const vec_int4 v16 = spu_splats(16);
-    const vec_int4 vlo = spu_splats(0);
-    const vec_int4 vhi = spu_splats(1023);
-    for (int y = 0; y < h; y++) {
-      const uint16_t *s = src + y * src_s;
-      uint16_t *d = dst + y * dst_s;
-      for (int x = 0; x < w; x += 4) {
-        vec_int4 sB = { s[x - 2*src_s], s[x + 1 - 2*src_s], s[x + 2 - 2*src_s], s[x + 3 - 2*src_s] };
-        vec_int4 sA = { s[x - 1*src_s], s[x + 1 - 1*src_s], s[x + 2 - 1*src_s], s[x + 3 - 1*src_s] };
-        vec_int4 s0 = { s[x + 0*src_s], s[x + 1 + 0*src_s], s[x + 2 + 0*src_s], s[x + 3 + 0*src_s] };
-        vec_int4 s1 = { s[x + 1*src_s], s[x + 1 + 1*src_s], s[x + 2 + 1*src_s], s[x + 3 + 1*src_s] };
-        vec_int4 s2 = { s[x + 2*src_s], s[x + 1 + 2*src_s], s[x + 2 + 2*src_s], s[x + 3 + 2*src_s] };
-        vec_int4 s3 = { s[x + 3*src_s], s[x + 1 + 3*src_s], s[x + 2 + 3*src_s], s[x + 3 + 3*src_s] };
-        vec_int4 s23 = spu_add(s0, s1);
-        vec_int4 s14 = spu_add(sA, s2);
-        vec_int4 s05 = spu_add(sB, s3);
-        vec_int4 t20 = spu_add(spu_sl(s23, 4), spu_sl(s23, 2));
-        vec_int4 t5  = spu_add(spu_sl(s14, 2), s14);
-        vec_int4 v   = spu_rlmaska(spu_add(spu_add(spu_sub(t20, t5), s05), v16), -5);
-        v = spu_sel(v, vhi, spu_cmpgt(v, vhi));
-        v = spu_sel(v, vlo, spu_cmpgt(vlo, v));
-        d[x + 0] = (uint16_t)spu_extract(v, 0);
-        d[x + 1] = (uint16_t)spu_extract(v, 1);
-        d[x + 2] = (uint16_t)spu_extract(v, 2);
-        d[x + 3] = (uint16_t)spu_extract(v, 3);
+    const vec_short8 v512 = spu_splats((int16_t)512);
+    const vec_short8 v16  = spu_splats((int16_t)16);
+    for (int x = 0; x < w; x += 8) {
+      const uint16_t *s = src + x - 2 * src_s;
+      vec_short8 xB = spu_sub((vec_short8)load_u16x8(s), v512); s += src_s;
+      vec_short8 xA = spu_sub((vec_short8)load_u16x8(s), v512); s += src_s;
+      vec_short8 x0 = spu_sub((vec_short8)load_u16x8(s), v512); s += src_s;
+      vec_short8 x1 = spu_sub((vec_short8)load_u16x8(s), v512); s += src_s;
+      vec_short8 x2 = spu_sub((vec_short8)load_u16x8(s), v512); s += src_s;
+      uint16_t *d = dst + x;
+      for (int y = 0; y < h; y++) {
+        vec_short8 x3 = spu_sub((vec_short8)load_u16x8(s), v512);
+        vec_short8 t  = tap6_s8_biased(xB, xA, x0, x1, x2, x3);
+        vec_short8 v  = clamp10_s8(spu_add(spu_rlmaska(spu_add(t, v16), -5), v512));
+        if (x + 8 <= w)
+          *(vec_ushort8 *)d = (vec_ushort8)v;
+        else
+          store_u16x4(d, (vec_ushort8)v);
+        xB = xA; xA = x0; x0 = x1; x1 = x2; x2 = x3;
+        s += src_s;
+        d += dst_s;
       }
     }
     return;
@@ -461,60 +570,64 @@ static void qpel_hv_put(uint16_t *dst, int dst_s, const uint16_t *src, int src_s
   const uint16_t *s = src - 2 * src_s;
 #ifdef __SPU__
   if ((w & 3) == 0 && w >= 4) {
-    const vec_int4 vpad = spu_splats(pad);
-    const vec_int4 v512 = spu_splats(512);
-    const vec_int4 vlo  = spu_splats(0);
-    const vec_int4 vhi  = spu_splats(1023);
+    /* Stage 1: biased tap6(s - 512) = tap6(s) - 16384 fits int16_t directly */
+    const vec_short8 v512s = spu_splats((int16_t)512);
+    const vec_short8 v20   = spu_splats((int16_t)20);
+    const vec_short8 vm5   = spu_splats((int16_t)-5);
+    const vec_int4   v512  = spu_splats(512);
+    (void)pad;
     for (int y = 0; y < h + 5; y++) {
       int16_t *t = tmp + y * 16;
-      for (int x = 0; x < w; x += 4) {
-        vec_int4 sB = { s[x - 2], s[x - 1], s[x + 0], s[x + 1] };
-        vec_int4 sA = { s[x - 1], s[x + 0], s[x + 1], s[x + 2] };
-        vec_int4 s0 = { s[x + 0], s[x + 1], s[x + 2], s[x + 3] };
-        vec_int4 s1 = { s[x + 1], s[x + 2], s[x + 3], s[x + 4] };
-        vec_int4 s2 = { s[x + 2], s[x + 3], s[x + 4], s[x + 5] };
-        vec_int4 s3 = { s[x + 3], s[x + 4], s[x + 5], s[x + 6] };
-        vec_int4 s23 = spu_add(s0, s1);
-        vec_int4 s14 = spu_add(sA, s2);
-        vec_int4 s05 = spu_add(sB, s3);
-        vec_int4 t20 = spu_add(spu_sl(s23, 4), spu_sl(s23, 2));
-        vec_int4 t5  = spu_add(spu_sl(s14, 2), s14);
-        vec_int4 v   = spu_add(spu_add(spu_sub(t20, t5), s05), vpad);
-        t[x + 0] = (int16_t)spu_extract(v, 0);
-        t[x + 1] = (int16_t)spu_extract(v, 1);
-        t[x + 2] = (int16_t)spu_extract(v, 2);
-        t[x + 3] = (int16_t)spu_extract(v, 3);
+      for (int x = 0; x < w; x += 8) {
+        vec_short8 xB, xA, x0, x1, x2, x3;
+        load_tap6_h_s8(s + x - 2, v512s, &xB, &xA, &x0, &x1, &x2, &x3);
+        vec_short8 v = tap6_s8_biased(xB, xA, x0, x1, x2, x3);
+        if (x + 8 <= w)
+          *(vec_short8 *)(t + x) = v;
+        else
+          store_u16x4((uint16_t *)(t + x), (vec_ushort8)v);
       }
       s += src_s;
     }
+    /* Stage 2: vertical 6-tap on biased int16_t rows; bias cancels cleanly: 16384*32/1024 = 512 */
     for (int y = 0; y < h; y++) {
       const int16_t *t = tmp + (y + 2) * 16;
       uint16_t *d = dst + y * dst_s;
-      for (int x = 0; x < w; x += 4) {
-        vec_int4 rB = { t[x - 32], t[x - 31], t[x - 30], t[x - 29] };
-        vec_int4 rA = { t[x - 16], t[x - 15], t[x - 14], t[x - 13] };
-        vec_int4 r0 = { t[x +  0], t[x +  1], t[x +  2], t[x +  3] };
-        vec_int4 r1 = { t[x + 16], t[x + 17], t[x + 18], t[x + 19] };
-        vec_int4 r2 = { t[x + 32], t[x + 33], t[x + 34], t[x + 35] };
-        vec_int4 r3 = { t[x + 48], t[x + 49], t[x + 50], t[x + 51] };
-        vec_int4 tB = spu_sub(rB, vpad);
-        vec_int4 tA = spu_sub(rA, vpad);
-        vec_int4 t0 = spu_sub(r0, vpad);
-        vec_int4 t1 = spu_sub(r1, vpad);
-        vec_int4 t2 = spu_sub(r2, vpad);
-        vec_int4 t3 = spu_sub(r3, vpad);
-        vec_int4 s23 = spu_add(t0, t1);
-        vec_int4 s14 = spu_add(tA, t2);
-        vec_int4 s05 = spu_add(tB, t3);
-        vec_int4 a20 = spu_add(spu_sl(s23, 4), spu_sl(s23, 2));
-        vec_int4 a5  = spu_add(spu_sl(s14, 2), s14);
-        vec_int4 v   = spu_rlmaska(spu_add(spu_add(spu_sub(a20, a5), s05), v512), -10);
-        v = spu_sel(v, vhi, spu_cmpgt(v, vhi));
-        v = spu_sel(v, vlo, spu_cmpgt(vlo, v));
-        d[x + 0] = (uint16_t)spu_extract(v, 0);
-        d[x + 1] = (uint16_t)spu_extract(v, 1);
-        d[x + 2] = (uint16_t)spu_extract(v, 2);
-        d[x + 3] = (uint16_t)spu_extract(v, 3);
+      for (int x = 0; x < w; x += 8) {
+        vec_short8 rB = *(const vec_short8 *)(t + x - 32);
+        vec_short8 rA = *(const vec_short8 *)(t + x - 16);
+        vec_short8 r0 = *(const vec_short8 *)(t + x +  0);
+        vec_short8 r1 = *(const vec_short8 *)(t + x + 16);
+        vec_short8 r2 = *(const vec_short8 *)(t + x + 32);
+        vec_short8 r3 = *(const vec_short8 *)(t + x + 48);
+
+        /* Even lanes (0,2,4,6) */
+        vec_int4 eB = spu_rlmaska((vec_int4)rB, -16);
+        vec_int4 eA = spu_rlmaska((vec_int4)rA, -16);
+        vec_int4 e0 = spu_rlmaska((vec_int4)r0, -16);
+        vec_int4 e1 = spu_rlmaska((vec_int4)r1, -16);
+        vec_int4 e2 = spu_rlmaska((vec_int4)r2, -16);
+        vec_int4 e3 = spu_rlmaska((vec_int4)r3, -16);
+        vec_int4 ve = spu_add(spu_add(eB, e3), v512);
+        ve = spu_madd((vec_short8)eA, vm5, ve);
+        ve = spu_madd((vec_short8)e2, vm5, ve);
+        ve = spu_madd((vec_short8)e0, v20, ve);
+        ve = spu_madd((vec_short8)e1, v20, ve);
+        ve = clamp10_i4(spu_add(spu_rlmaska(ve, -10), v512));
+
+        /* Odd lanes (1,3,5,7): low 16 bits already in position for spu_madd */
+        vec_int4 vo = spu_add(spu_add(spu_extend(rB), spu_extend(r3)), v512);
+        vo = spu_madd(rA, vm5, vo);
+        vo = spu_madd(r2, vm5, vo);
+        vo = spu_madd(r0, v20, vo);
+        vo = spu_madd(r1, v20, vo);
+        vo = clamp10_i4(spu_add(spu_rlmaska(vo, -10), v512));
+
+        vec_ushort8 out = pack_eo_u16(ve, vo);
+        if (x + 8 <= w)
+          *(vec_ushort8 *)(d + x) = out;
+        else
+          store_u16x4(d + x, out);
       }
     }
     return;
@@ -541,6 +654,26 @@ static void qpel_hv_put(uint16_t *dst, int dst_s, const uint16_t *src, int src_s
 static void l2_avg_u16(uint16_t *dst, int dst_s, const uint16_t *a, int a_s,
                        const uint16_t *b, int b_s, int w, int h)
 {
+#ifdef __SPU__
+  if ((w & 3) == 0 && w >= 4) {
+    const vec_ushort8 v1 = spu_splats((uint16_t)1);
+    for (int y = 0; y < h; y++) {
+      const uint16_t *pa = a + y * a_s;
+      const uint16_t *pb = b + y * b_s;
+      uint16_t *pd = dst + y * dst_s;
+      for (int x = 0; x < w; x += 8) {
+        vec_ushort8 va = load_u16x8(pa + x);
+        vec_ushort8 vb = load_u16x8(pb + x);
+        vec_ushort8 vr = spu_rlmask(spu_add(spu_add(va, vb), v1), -1);
+        if (x + 8 <= w)
+          *(vec_ushort8 *)(pd + x) = vr;
+        else
+          store_u16x4(pd + x, vr);
+      }
+    }
+    return;
+  }
+#endif
   for (int y = 0; y < h; y++) {
     for (int x = 0; x < w; x++) {
       dst[y * dst_s + x] = (uint16_t)((a[y * a_s + x] + b[y * b_s + x] + 1) >> 1);
@@ -552,12 +685,28 @@ static void l2_avg_u16(uint16_t *dst, int dst_s, const uint16_t *a, int a_s,
 static void mc_luma_qpel(uint16_t *dst, int dst_s, const uint16_t *src, int src_s,
                          int16_t *hv_tmp, int w, int h, int mx_sub, int my_sub)
 {
-  uint16_t h1[16 * 16];
-  uint16_t h2[16 * 16];
+  uint16_t h1[16 * 16] __attribute__((aligned(16)));
+  uint16_t h2[16 * 16] __attribute__((aligned(16)));
   int xy = mx_sub + (my_sub << 2);
 
   switch (xy) {
     case 0: /* 00 */
+#ifdef __SPU__
+      if ((w & 7) == 0 && w >= 8) {
+        for (int y = 0; y < h; y++) {
+          const uint16_t *s = src + y * src_s;
+          uint16_t *d = dst + y * dst_s;
+          for (int x = 0; x < w; x += 8)
+            *(vec_ushort8 *)(d + x) = load_u16x8(s + x);
+        }
+        break;
+      }
+      if (w == 4) {
+        for (int y = 0; y < h; y++)
+          store_u16x4(dst + y * dst_s, load_u16x8(src + y * src_s));
+        break;
+      }
+#endif
       for (int y = 0; y < h; y++)
         memcpy(dst + y * dst_s, src + y * src_s, (size_t)w * 2u);
       break;
@@ -638,10 +787,58 @@ static void mc_chroma_epel(uint16_t *dst, int dst_s, const uint16_t *src, int sr
   const int32_t D = fx * fy;
 
   if (B == 0 && C == 0 && D == 0) {
+#ifdef __SPU__
+    if (w == 8) {
+      for (int y = 0; y < h; y++)
+        *(vec_ushort8 *)(dst + y * dst_s) = load_u16x8(src + y * src_s);
+      return;
+    }
+    if (w == 4) {
+      for (int y = 0; y < h; y++)
+        store_u16x4(dst + y * dst_s, load_u16x8(src + y * src_s));
+      return;
+    }
+#endif
     for (int y = 0; y < h; y++)
       memcpy(dst + y * dst_s, src + y * src_s, (size_t)w * 2u);
     return;
   }
+
+#ifdef __SPU__
+  if ((w & 3) == 0 && w >= 4) {
+    const vec_short8 vA = spu_splats((int16_t)A);
+    const vec_short8 vB = spu_splats((int16_t)B);
+    const vec_short8 vC = spu_splats((int16_t)C);
+    const vec_short8 vD = spu_splats((int16_t)D);
+    const vec_int4   v32 = spu_splats(32);
+    for (int y = 0; y < h; y++) {
+      const uint16_t *s0 = src + y * src_s;
+      const uint16_t *s1 = s0 + src_s;
+      uint16_t *d = dst + y * dst_s;
+      for (int x = 0; x < w; x += 8) {
+        vec_short8 r00 = (vec_short8)load_u16x8(s0 + x);
+        vec_short8 r01 = (vec_short8)load_u16x8(s0 + x + 1);
+        vec_short8 r10 = (vec_short8)load_u16x8(s1 + x);
+        vec_short8 r11 = (vec_short8)load_u16x8(s1 + x + 1);
+
+        vec_int4 ve = spu_madd((vec_short8)spu_rlmask((vec_uint4)r00, -16), vA,
+                      spu_madd((vec_short8)spu_rlmask((vec_uint4)r01, -16), vB,
+                      spu_madd((vec_short8)spu_rlmask((vec_uint4)r10, -16), vC,
+                      spu_madd((vec_short8)spu_rlmask((vec_uint4)r11, -16), vD, v32))));
+        vec_int4 vo = spu_madd(r00, vA,
+                      spu_madd(r01, vB,
+                      spu_madd(r10, vC,
+                      spu_madd(r11, vD, v32))));
+        vec_ushort8 out = pack_eo_u16(spu_rlmask(ve, -6), spu_rlmask(vo, -6));
+        if (x + 8 <= w)
+          *(vec_ushort8 *)(d + x) = out;
+        else
+          store_u16x4(d + x, out);
+      }
+    }
+    return;
+  }
+#endif
 
   for (int y = 0; y < h; y++) {
     const uint16_t *s0 = src + y * src_s;
@@ -660,6 +857,27 @@ static void apply_weight1(uint16_t *dst, int dst_s, int w, int h,
   int32_t off = (int32_t)((uint32_t)offset << (log2_denom + 2));
   if (log2_denom)
     off += 1 << (log2_denom - 1);
+#ifdef __SPU__
+  if ((w & 3) == 0 && w >= 4) {
+    const vec_short8 vw   = spu_splats((int16_t)weight);
+    const vec_int4   voff = spu_splats(off);
+    const int sh = -log2_denom;
+    for (int y = 0; y < h; y++) {
+      uint16_t *d = dst + y * dst_s;
+      for (int x = 0; x < w; x += 8) {
+        vec_short8 rd = (x + 8 <= w) ? *(const vec_short8 *)(d + x) : (vec_short8)load_u16x4(d + x);
+        vec_int4 ve = clamp10_i4(spu_rlmaska(spu_madd((vec_short8)spu_rlmask((vec_uint4)rd, -16), vw, voff), sh));
+        vec_int4 vo = clamp10_i4(spu_rlmaska(spu_madd(rd, vw, voff), sh));
+        vec_ushort8 out = pack_eo_u16(ve, vo);
+        if (x + 8 <= w)
+          *(vec_ushort8 *)(d + x) = out;
+        else
+          store_u16x4(d + x, out);
+      }
+    }
+    return;
+  }
+#endif
   for (int y = 0; y < h; y++) {
     uint16_t *d = dst + y * dst_s;
     for (int x = 0; x < w; x++)
@@ -672,6 +890,32 @@ static void apply_biweight(uint16_t *dst, int dst_s, const uint16_t *src, int sr
 {
   int32_t off = (int32_t)(((uint32_t)(((uint32_t)offset << 2) + 1u) | 1u) << log2_denom);
   int sh = log2_denom + 1;
+#ifdef __SPU__
+  if ((w & 3) == 0 && w >= 4) {
+    const vec_short8 vwd  = spu_splats((int16_t)wd);
+    const vec_short8 vws  = spu_splats((int16_t)ws);
+    const vec_int4   voff = spu_splats(off);
+    const int nsh = -sh;
+    for (int y = 0; y < h; y++) {
+      uint16_t *d = dst + y * dst_s;
+      const uint16_t *s = src + y * src_s;
+      for (int x = 0; x < w; x += 8) {
+        vec_short8 rd = (x + 8 <= w) ? *(const vec_short8 *)(d + x) : (vec_short8)load_u16x4(d + x);
+        vec_short8 rs = (x + 8 <= w) ? *(const vec_short8 *)(s + x) : (vec_short8)load_u16x4(s + x);
+        vec_int4 ve = clamp10_i4(spu_rlmaska(
+                        spu_madd((vec_short8)spu_rlmask((vec_uint4)rs, -16), vws,
+                                 spu_madd((vec_short8)spu_rlmask((vec_uint4)rd, -16), vwd, voff)), nsh));
+        vec_int4 vo = clamp10_i4(spu_rlmaska(spu_madd(rs, vws, spu_madd(rd, vwd, voff)), nsh));
+        vec_ushort8 out = pack_eo_u16(ve, vo);
+        if (x + 8 <= w)
+          *(vec_ushort8 *)(d + x) = out;
+        else
+          store_u16x4(d + x, out);
+      }
+    }
+    return;
+  }
+#endif
   for (int y = 0; y < h; y++) {
     uint16_t *d = dst + y * dst_s;
     const uint16_t *s = src + y * src_s;
@@ -684,6 +928,45 @@ static void apply_biweight(uint16_t *dst, int dst_s, const uint16_t *src, int sr
 
 static void h264_idct4_add(uint16_t *dst, int dst_s, const int32_t *in_blk)
 {
+#ifdef __SPU__
+  const vec_int4 *in = (const vec_int4 *)in_blk;
+  vec_int4 b0 = spu_insert(spu_extract(in[0], 0) + 32, in[0], 0);
+  vec_int4 b1 = in[1];
+  vec_int4 b2 = in[2];
+  vec_int4 b3 = in[3];
+
+  vec_int4 z0 = spu_add(b0, b2);
+  vec_int4 z1 = spu_sub(b0, b2);
+  vec_int4 z2 = spu_sub(spu_rlmaska(b1, -1), b3);
+  vec_int4 z3 = spu_add(b1, spu_rlmaska(b3, -1));
+  b0 = spu_add(z0, z3);
+  b1 = spu_add(z1, z2);
+  b2 = spu_sub(z1, z2);
+  b3 = spu_sub(z0, z3);
+
+  transpose4x4_i4(&b0, &b1, &b2, &b3);
+
+  z0 = spu_add(b0, b2);
+  z1 = spu_sub(b0, b2);
+  z2 = spu_sub(spu_rlmaska(b1, -1), b3);
+  z3 = spu_add(b1, spu_rlmaska(b3, -1));
+  vec_int4 o0 = spu_rlmaska(spu_add(z0, z3), -6);
+  vec_int4 o1 = spu_rlmaska(spu_add(z1, z2), -6);
+  vec_int4 o2 = spu_rlmaska(spu_sub(z1, z2), -6);
+  vec_int4 o3 = spu_rlmaska(spu_sub(z0, z3), -6);
+
+  /* o0..o3 already match FFmpeg's transposed row layout dst[x + y*dst_s] */
+  const vec_uchar16 u4 = { 0x80,0x80,0,1, 0x80,0x80,2,3, 0x80,0x80,4,5, 0x80,0x80,6,7 };
+  vec_int4 d0 = (vec_int4)spu_shuffle((vec_uchar16)load_u16x4(dst + 0 * dst_s), (vec_uchar16)o0, u4);
+  vec_int4 d1 = (vec_int4)spu_shuffle((vec_uchar16)load_u16x4(dst + 1 * dst_s), (vec_uchar16)o1, u4);
+  vec_int4 d2 = (vec_int4)spu_shuffle((vec_uchar16)load_u16x4(dst + 2 * dst_s), (vec_uchar16)o2, u4);
+  vec_int4 d3 = (vec_int4)spu_shuffle((vec_uchar16)load_u16x4(dst + 3 * dst_s), (vec_uchar16)o3, u4);
+
+  store_u16x4(dst + 0 * dst_s, pack_i32x4_u16(clamp10_i4(spu_add(d0, o0))));
+  store_u16x4(dst + 1 * dst_s, pack_i32x4_u16(clamp10_i4(spu_add(d1, o1))));
+  store_u16x4(dst + 2 * dst_s, pack_i32x4_u16(clamp10_i4(spu_add(d2, o2))));
+  store_u16x4(dst + 3 * dst_s, pack_i32x4_u16(clamp10_i4(spu_add(d3, o3))));
+#else
   int32_t b[16];
   memcpy(b, in_blk, sizeof(b));
   b[0] += 32;
@@ -708,11 +991,21 @@ static void h264_idct4_add(uint16_t *dst, int dst_s, const int32_t *in_blk)
     dst[i + 2*dst_s] = h264_clip10(dst[i + 2*dst_s] + ((int32_t)(z1 - z2) >> 6));
     dst[i + 3*dst_s] = h264_clip10(dst[i + 3*dst_s] + ((int32_t)(z0 - z3) >> 6));
   }
+#endif
 }
 
 static void h264_idct4_dc_add(uint16_t *dst, int dst_s, int32_t dc_raw)
 {
   int32_t dc = (dc_raw + 32) >> 6;
+#ifdef __SPU__
+  const vec_int4 vdc = spu_splats(dc);
+  const vec_uchar16 u4 = { 0x80,0x80,0,1, 0x80,0x80,2,3, 0x80,0x80,4,5, 0x80,0x80,6,7 };
+  for (int y = 0; y < 4; y++) {
+    uint16_t *d = dst + y * dst_s;
+    vec_int4 dv = (vec_int4)spu_shuffle((vec_uchar16)load_u16x4(d), (vec_uchar16)vdc, u4);
+    store_u16x4(d, pack_i32x4_u16(clamp10_i4(spu_add(dv, vdc))));
+  }
+#else
   for (int y = 0; y < 4; y++) {
     uint16_t *d = dst + y * dst_s;
     d[0] = h264_clip10(d[0] + dc);
@@ -720,10 +1013,89 @@ static void h264_idct4_dc_add(uint16_t *dst, int dst_s, int32_t dc_raw)
     d[2] = h264_clip10(d[2] + dc);
     d[3] = h264_clip10(d[3] + dc);
   }
+#endif
 }
+
+#ifdef __SPU__
+static inline void idct8_butterfly(vec_int4 x[8])
+{
+  vec_int4 a0 = spu_add(x[0], x[4]);
+  vec_int4 a2 = spu_sub(x[0], x[4]);
+  vec_int4 a4 = spu_sub(spu_rlmaska(x[2], -1), x[6]);
+  vec_int4 a6 = spu_add(spu_rlmaska(x[6], -1), x[2]);
+  vec_int4 b0 = spu_add(a0, a6);
+  vec_int4 b2 = spu_add(a2, a4);
+  vec_int4 b4 = spu_sub(a2, a4);
+  vec_int4 b6 = spu_sub(a0, a6);
+
+  vec_int4 a1 = spu_sub(spu_sub(spu_sub(x[5], x[3]), x[7]), spu_rlmaska(x[7], -1));
+  vec_int4 a3 = spu_sub(spu_sub(spu_add(x[1], x[7]), x[3]), spu_rlmaska(x[3], -1));
+  vec_int4 a5 = spu_add(spu_add(spu_sub(x[7], x[1]), x[5]), spu_rlmaska(x[5], -1));
+  vec_int4 a7 = spu_add(spu_add(spu_add(x[3], x[5]), x[1]), spu_rlmaska(x[1], -1));
+
+  vec_int4 b1 = spu_add(spu_rlmaska(a7, -2), a1);
+  vec_int4 b3 = spu_add(a3, spu_rlmaska(a5, -2));
+  vec_int4 b5 = spu_sub(spu_rlmaska(a3, -2), a5);
+  vec_int4 b7 = spu_sub(a7, spu_rlmaska(a1, -2));
+
+  x[0] = spu_add(b0, b7);
+  x[7] = spu_sub(b0, b7);
+  x[1] = spu_add(b2, b5);
+  x[6] = spu_sub(b2, b5);
+  x[2] = spu_add(b4, b3);
+  x[5] = spu_sub(b4, b3);
+  x[3] = spu_add(b6, b1);
+  x[4] = spu_sub(b6, b1);
+}
+#endif
 
 static void h264_idct8_add(uint16_t *dst, int dst_s, const int32_t *in_blk)
 {
+#ifdef __SPU__
+  const vec_int4 *in = (const vec_int4 *)in_blk;
+  vec_int4 lo[8], hi[8];
+  for (int r = 0; r < 8; r++) {
+    lo[r] = in[r * 2 + 0];
+    hi[r] = in[r * 2 + 1];
+  }
+  lo[0] = spu_insert(spu_extract(lo[0], 0) + 32, lo[0], 0);
+
+  idct8_butterfly(lo);
+  idct8_butterfly(hi);
+
+  /* 8x8 transpose across four 4x4 quads */
+  transpose4x4_i4(&lo[0], &lo[1], &lo[2], &lo[3]);
+  transpose4x4_i4(&hi[4], &hi[5], &hi[6], &hi[7]);
+  transpose4x4_i4(&lo[4], &lo[5], &lo[6], &lo[7]);
+  transpose4x4_i4(&hi[0], &hi[1], &hi[2], &hi[3]);
+  for (int r = 0; r < 4; r++) {
+    vec_int4 t = lo[r + 4];
+    lo[r + 4] = hi[r];
+    hi[r] = t;
+  }
+
+  idct8_butterfly(lo);
+  idct8_butterfly(hi);
+
+  for (int r = 0; r < 8; r++) {
+    lo[r] = spu_rlmaska(lo[r], -6);
+    hi[r] = spu_rlmaska(hi[r], -6);
+  }
+
+  /* (lo[r], hi[r]) already match FFmpeg's transposed row layout dst[x + r*dst_s] */
+  for (int r = 0; r < 8; r++) {
+    vec_ushort8 *dp = (vec_ushort8 *)(dst + r * dst_s);
+    vec_ushort8 d = *dp;
+    vec_int4 de = (vec_int4)spu_rlmask((vec_uint4)d, -16);
+    vec_int4 d_o = (vec_int4)spu_and((vec_uint4)d, spu_splats(0xFFFFu));
+    /* lo[r] = cols 0..3, hi[r] = cols 4..7; interleave to even/odd via shuffles */
+    const vec_uchar16 pe = { 0,1,2,3, 8,9,10,11, 16,17,18,19, 24,25,26,27 };
+    const vec_uchar16 po = { 4,5,6,7, 12,13,14,15, 20,21,22,23, 28,29,30,31 };
+    vec_int4 re = (vec_int4)spu_shuffle((vec_uchar16)lo[r], (vec_uchar16)hi[r], pe);
+    vec_int4 ro = (vec_int4)spu_shuffle((vec_uchar16)lo[r], (vec_uchar16)hi[r], po);
+    *dp = pack_eo_u16(clamp10_i4(spu_add(de, re)), clamp10_i4(spu_add(d_o, ro)));
+  }
+#else
   int32_t b[64];
   memcpy(b, in_blk, sizeof(b));
   b[0] += 32;
@@ -780,16 +1152,29 @@ static void h264_idct8_add(uint16_t *dst, int dst_s, const int32_t *in_blk)
     dst[i + 6*dst_s] = h264_clip10(dst[i + 6*dst_s] + ((int32_t)(b2 - b5) >> 6));
     dst[i + 7*dst_s] = h264_clip10(dst[i + 7*dst_s] + ((int32_t)(b0 - b7) >> 6));
   }
+#endif
 }
 
 static void h264_idct8_dc_add(uint16_t *dst, int dst_s, int32_t dc_raw)
 {
   int32_t dc = (dc_raw + 32) >> 6;
+#ifdef __SPU__
+  const vec_int4 vdc = spu_splats(dc);
+  const vec_uint4 vmask = spu_splats(0xFFFFu);
+  for (int y = 0; y < 8; y++) {
+    vec_ushort8 *dp = (vec_ushort8 *)(dst + y * dst_s);
+    vec_ushort8 d = *dp;
+    vec_int4 ve = clamp10_i4(spu_add((vec_int4)spu_rlmask((vec_uint4)d, -16), vdc));
+    vec_int4 vo = clamp10_i4(spu_add((vec_int4)spu_and((vec_uint4)d, vmask), vdc));
+    *dp = pack_eo_u16(ve, vo);
+  }
+#else
   for (int y = 0; y < 8; y++) {
     uint16_t *d = dst + y * dst_s;
     for (int x = 0; x < 8; x++)
       d[x] = h264_clip10(d[x] + dc);
   }
+#endif
 }
 
 /* ---------- H.264 10-bit Intra Prediction (bit-exact FFmpeg h264pred_template.c) ---------- */
@@ -1307,10 +1692,10 @@ static void load_intra_borders(const h264_spu_job_t *j, int mb_x, int mb_y)
   const int cw = pw >> 1;
 
   if (mb_x > 0) {
-    for (int y = 0; y < 16; y++) ls_y[1 + y][0] = ls_left_y[y];
+    for (int y = 0; y < 16; y++) ls_y[1 + y][H264_LS_ORIG_X - 1] = ls_left_y[y];
     for (int y = 0; y < 8; y++) {
-      ls_cb[1 + y][0] = ls_left_cb[y];
-      ls_cr[1 + y][0] = ls_left_cr[y];
+      ls_cb[1 + y][H264_LS_ORIG_X - 1] = ls_left_cb[y];
+      ls_cr[1 + y][H264_LS_ORIG_X - 1] = ls_left_cr[y];
     }
   }
   if (mb_y > 0) {
@@ -1324,27 +1709,29 @@ static void load_intra_borders(const h264_spu_job_t *j, int mb_x, int mb_y)
     int byte_x0 = x0 * 2, byte_x1 = (x1 + 1) * 2;
     int al_x0 = byte_x0 & ~15;
     uint64_t ea_y = j->data_ea[0] + (int64_t)(mb_y * 16 - 1) * j->linesize[0] + (uint32_t)al_x0;
-    uint8_t *raw = spu_dma_get_unaligned((uint8_t *)ls_top_scr, ea_y,
-                                         (uint32_t)(byte_x1 - al_x0), TAG_TOP);
-    const uint16_t *sp = (const uint16_t *)(const void *)(raw + (byte_x0 - al_x0));
-    int dst_off = (mb_x > 0) ? 0 : 1;
-    int cnt = x1 - x0 + 1;
-    memcpy(&ls_y[0][dst_off], sp, (size_t)cnt * 2u);
+    uint8_t *raw_y = spu_dma_get_unaligned_async((uint8_t *)ls_top_scr[0], ea_y,
+                                                 (uint32_t)(byte_x1 - al_x0), TAG_TOP);
 
     int cx0 = (mb_x > 0) ? (mb_x * 8 - 1) : 0;
     int cx1 = (mb_x * 8 + 8 < cw) ? (mb_x * 8 + 7) : (cw - 1);
     int cbx0 = cx0 * 2, cbx1 = (cx1 + 1) * 2;
     int cal0 = cbx0 & ~15;
-    int cdst = (mb_x > 0) ? 0 : 1;
-    int ccnt = cx1 - cx0 + 1;
-
     uint64_t ea_cb = j->data_ea[1] + (int64_t)(mb_y * 8 - 1) * j->linesize[1] + (uint32_t)cal0;
-    raw = spu_dma_get_unaligned((uint8_t *)ls_top_scr, ea_cb, (uint32_t)(cbx1 - cal0), TAG_TOP);
-    memcpy(&ls_cb[0][cdst], raw + (cbx0 - cal0), (size_t)ccnt * 2u);
-
+    uint8_t *raw_cb = spu_dma_get_unaligned_async((uint8_t *)ls_top_scr[1], ea_cb,
+                                                  (uint32_t)(cbx1 - cal0), TAG_TOP);
     uint64_t ea_cr = j->data_ea[2] + (int64_t)(mb_y * 8 - 1) * j->linesize[2] + (uint32_t)cal0;
-    raw = spu_dma_get_unaligned((uint8_t *)ls_top_scr, ea_cr, (uint32_t)(cbx1 - cal0), TAG_TOP);
-    memcpy(&ls_cr[0][cdst], raw + (cbx0 - cal0), (size_t)ccnt * 2u);
+    uint8_t *raw_cr = spu_dma_get_unaligned_async((uint8_t *)ls_top_scr[2], ea_cr,
+                                                  (uint32_t)(cbx1 - cal0), TAG_TOP);
+    spu_dma_wait(TAG_TOP);
+
+    int dst_off = (mb_x > 0) ? (H264_LS_ORIG_X - 1) : H264_LS_ORIG_X;
+    int cnt = x1 - x0 + 1;
+    memcpy(&ls_y[0][dst_off], raw_y + (byte_x0 - al_x0), (size_t)cnt * 2u);
+
+    int cdst = (mb_x > 0) ? (H264_LS_ORIG_X - 1) : H264_LS_ORIG_X;
+    int ccnt = cx1 - cx0 + 1;
+    memcpy(&ls_cb[0][cdst], raw_cb + (cbx0 - cal0), (size_t)ccnt * 2u);
+    memcpy(&ls_cr[0][cdst], raw_cr + (cbx0 - cal0), (size_t)ccnt * 2u);
   }
 }
 
@@ -1375,9 +1762,9 @@ void h264_spu_recon_rows(const h264_spu_job_t *j)
       h264_rec_mb_t mh;
       rr_read(&rr, &mh, sizeof(mh));
 
-      uint16_t *mb_y_dst  = &ls_y[1][1];
-      uint16_t *mb_cb_dst = &ls_cb[1][1];
-      uint16_t *mb_cr_dst = &ls_cr[1][1];
+      uint16_t *mb_y_dst  = &ls_y[1][H264_LS_ORIG_X];
+      uint16_t *mb_cb_dst = &ls_cb[1][H264_LS_ORIG_X];
+      uint16_t *mb_cr_dst = &ls_cr[1][H264_LS_ORIG_X];
 
       if (mh.mb_type == H264_MB_INTRA_PCM) {
         for (int r = 0; r < 16; r++) rr_read(&rr, mb_y_dst + r * H264_LS_STRIDE_Y, 16 * 2);
@@ -1398,31 +1785,65 @@ void h264_spu_recon_rows(const h264_spu_job_t *j)
           uint16_t *dcb = mb_cb_dst + cy0 * H264_LS_STRIDE_C + cx0;
           uint16_t *dcr = mb_cr_dst + cy0 * H264_LS_STRIDE_C + cx0;
 
+          ref_patch_t py0, pcb0, pcr0, py1, pcb1, pcr1;
+          int smx0 = 0, smy0 = 0, cfx0 = 0, cfy0 = 0;
+          int smx1 = 0, smy1 = 0, cfx1 = 0, cfy1 = 0;
+
+          /* Issue all reference DMAs for L0 (and L1 if bi-pred) up front so MFC overlaps them */
           if (has_l0) {
             int mx = mb_x * 64 + x0 * 4 + pt.mv0x;
             int my = mb_y * 64 + y0 * 4 + pt.mv0y;
             int fmx = mx >> 2, fmy = my >> 2;
-            int smx = mx & 3, smy = my & 3;
-            int pad_r = smx ? 3 : 0, pad_b = smy ? 3 : 0;
-            int pad_l = smx ? 2 : 0, pad_t = smy ? 2 : 0;
-            fetch_patch_u16(&ls_ref_y[0][0], H264_REF_Y_STRIDE,
-                            ls_hdr.ref_ea[0][pt.ref0][0], ls_hdr.ref_ls[0],
-                            pw, ph, fmx - pad_l, fmy - pad_t, w + pad_l + pad_r, h + pad_t + pad_b);
-            mc_luma_qpel(dy, H264_LS_STRIDE_Y, &ls_ref_y[pad_t][pad_l], H264_REF_Y_STRIDE,
-                         &ls_hv_tmp[0][0], w, h, smx, smy);
-
+            smx0 = mx & 3; smy0 = my & 3;
+            int pad_r = smx0 ? 3 : 0, pad_b = smy0 ? 3 : 0;
+            int pad_l = smx0 ? 2 : 0, pad_t = smy0 ? 2 : 0;
+            start_fetch_patch_u16(&py0, &ls_ref_dma_y[0][0][0], &ls_ref_y[0][0][0], H264_REF_Y_STRIDE,
+                                  ls_get_lst_y[0], TAG_REF_Y0,
+                                  ls_hdr.ref_ea[0][pt.ref0][0], ls_hdr.ref_ls[0],
+                                  pw, ph, fmx - pad_l, fmy - pad_t, w + pad_l + pad_r, h + pad_t + pad_b,
+                                  pad_l, pad_t);
             int cmx = mx >> 3, cmy = my >> 3;
-            int cfx = mx & 7, cfy = my & 7;
-            fetch_patch_u16(&ls_ref_c[0][0][0], H264_REF_C_STRIDE,
-                            ls_hdr.ref_ea[0][pt.ref0][1], ls_hdr.ref_ls[1],
-                            cw, ch, cmx, cmy, cw_p + (cfx ? 1 : 0), ch_p + (cfy ? 1 : 0));
-            mc_chroma_epel(dcb, H264_LS_STRIDE_C, &ls_ref_c[0][0][0], H264_REF_C_STRIDE,
-                           cw_p, ch_p, cfx, cfy);
-            fetch_patch_u16(&ls_ref_c[1][0][0], H264_REF_C_STRIDE,
-                            ls_hdr.ref_ea[0][pt.ref0][2], ls_hdr.ref_ls[1],
-                            cw, ch, cmx, cmy, cw_p + (cfx ? 1 : 0), ch_p + (cfy ? 1 : 0));
-            mc_chroma_epel(dcr, H264_LS_STRIDE_C, &ls_ref_c[1][0][0], H264_REF_C_STRIDE,
-                           cw_p, ch_p, cfx, cfy);
+            cfx0 = mx & 7; cfy0 = my & 7;
+            start_fetch_patch_u16(&pcb0, &ls_ref_dma_c[0][0][0][0], &ls_ref_c[0][0][0][0], H264_REF_C_STRIDE,
+                                  ls_get_lst_c[0][0], TAG_REF_C0,
+                                  ls_hdr.ref_ea[0][pt.ref0][1], ls_hdr.ref_ls[1],
+                                  cw, ch, cmx, cmy, cw_p + (cfx0 ? 1 : 0), ch_p + (cfy0 ? 1 : 0), 0, 0);
+            start_fetch_patch_u16(&pcr0, &ls_ref_dma_c[0][1][0][0], &ls_ref_c[0][1][0][0], H264_REF_C_STRIDE,
+                                  ls_get_lst_c[0][1], TAG_REF_C0,
+                                  ls_hdr.ref_ea[0][pt.ref0][2], ls_hdr.ref_ls[1],
+                                  cw, ch, cmx, cmy, cw_p + (cfx0 ? 1 : 0), ch_p + (cfy0 ? 1 : 0), 0, 0);
+          }
+
+          if (has_l1) {
+            int mx = mb_x * 64 + x0 * 4 + pt.mv1x;
+            int my = mb_y * 64 + y0 * 4 + pt.mv1y;
+            int fmx = mx >> 2, fmy = my >> 2;
+            smx1 = mx & 3; smy1 = my & 3;
+            int pad_r = smx1 ? 3 : 0, pad_b = smy1 ? 3 : 0;
+            int pad_l = smx1 ? 2 : 0, pad_t = smy1 ? 2 : 0;
+            start_fetch_patch_u16(&py1, &ls_ref_dma_y[1][0][0], &ls_ref_y[1][0][0], H264_REF_Y_STRIDE,
+                                  ls_get_lst_y[1], TAG_REF_Y1,
+                                  ls_hdr.ref_ea[1][pt.ref1][0], ls_hdr.ref_ls[0],
+                                  pw, ph, fmx - pad_l, fmy - pad_t, w + pad_l + pad_r, h + pad_t + pad_b,
+                                  pad_l, pad_t);
+            int cmx = mx >> 3, cmy = my >> 3;
+            cfx1 = mx & 7; cfy1 = my & 7;
+            start_fetch_patch_u16(&pcb1, &ls_ref_dma_c[1][0][0][0], &ls_ref_c[1][0][0][0], H264_REF_C_STRIDE,
+                                  ls_get_lst_c[1][0], TAG_REF_C1,
+                                  ls_hdr.ref_ea[1][pt.ref1][1], ls_hdr.ref_ls[1],
+                                  cw, ch, cmx, cmy, cw_p + (cfx1 ? 1 : 0), ch_p + (cfy1 ? 1 : 0), 0, 0);
+            start_fetch_patch_u16(&pcr1, &ls_ref_dma_c[1][1][0][0], &ls_ref_c[1][1][0][0], H264_REF_C_STRIDE,
+                                  ls_get_lst_c[1][1], TAG_REF_C1,
+                                  ls_hdr.ref_ea[1][pt.ref1][2], ls_hdr.ref_ls[1],
+                                  cw, ch, cmx, cmy, cw_p + (cfx1 ? 1 : 0), ch_p + (cfy1 ? 1 : 0), 0, 0);
+          }
+
+          if (has_l0) {
+            if (py0.tag >= 0) spu_dma_wait((uint32_t)py0.tag);
+            mc_luma_qpel(dy, H264_LS_STRIDE_Y, py0.src, py0.stride, &ls_hv_tmp[0][0], w, h, smx0, smy0);
+            if (pcb0.tag >= 0 || pcr0.tag >= 0) spu_dma_wait(TAG_REF_C0);
+            mc_chroma_epel(dcb, H264_LS_STRIDE_C, pcb0.src, pcb0.stride, cw_p, ch_p, cfx0, cfy0);
+            mc_chroma_epel(dcr, H264_LS_STRIDE_C, pcr0.src, pcr0.stride, cw_p, ch_p, cfx0, cfy0);
           }
 
           if (has_l1) {
@@ -1432,30 +1853,11 @@ void h264_spu_recon_rows(const h264_spu_job_t *j)
             int tys  = has_l0 ? 16 : H264_LS_STRIDE_Y;
             int tcs  = has_l0 ? 8  : H264_LS_STRIDE_C;
 
-            int mx = mb_x * 64 + x0 * 4 + pt.mv1x;
-            int my = mb_y * 64 + y0 * 4 + pt.mv1y;
-            int fmx = mx >> 2, fmy = my >> 2;
-            int smx = mx & 3, smy = my & 3;
-            int pad_r = smx ? 3 : 0, pad_b = smy ? 3 : 0;
-            int pad_l = smx ? 2 : 0, pad_t = smy ? 2 : 0;
-            fetch_patch_u16(&ls_ref_y[0][0], H264_REF_Y_STRIDE,
-                            ls_hdr.ref_ea[1][pt.ref1][0], ls_hdr.ref_ls[0],
-                            pw, ph, fmx - pad_l, fmy - pad_t, w + pad_l + pad_r, h + pad_t + pad_b);
-            mc_luma_qpel(ty, tys, &ls_ref_y[pad_t][pad_l], H264_REF_Y_STRIDE,
-                         &ls_hv_tmp[0][0], w, h, smx, smy);
-
-            int cmx = mx >> 3, cmy = my >> 3;
-            int cfx = mx & 7, cfy = my & 7;
-            fetch_patch_u16(&ls_ref_c[0][0][0], H264_REF_C_STRIDE,
-                            ls_hdr.ref_ea[1][pt.ref1][1], ls_hdr.ref_ls[1],
-                            cw, ch, cmx, cmy, cw_p + (cfx ? 1 : 0), ch_p + (cfy ? 1 : 0));
-            mc_chroma_epel(tcb, tcs, &ls_ref_c[0][0][0], H264_REF_C_STRIDE,
-                           cw_p, ch_p, cfx, cfy);
-            fetch_patch_u16(&ls_ref_c[1][0][0], H264_REF_C_STRIDE,
-                            ls_hdr.ref_ea[1][pt.ref1][2], ls_hdr.ref_ls[1],
-                            cw, ch, cmx, cmy, cw_p + (cfx ? 1 : 0), ch_p + (cfy ? 1 : 0));
-            mc_chroma_epel(tcr, tcs, &ls_ref_c[1][0][0], H264_REF_C_STRIDE,
-                           cw_p, ch_p, cfx, cfy);
+            if (py1.tag >= 0) spu_dma_wait((uint32_t)py1.tag);
+            mc_luma_qpel(ty, tys, py1.src, py1.stride, &ls_hv_tmp[0][0], w, h, smx1, smy1);
+            if (pcb1.tag >= 0 || pcr1.tag >= 0) spu_dma_wait(TAG_REF_C1);
+            mc_chroma_epel(tcb, tcs, pcb1.src, pcb1.stride, cw_p, ch_p, cfx1, cfy1);
+            mc_chroma_epel(tcr, tcs, pcr1.src, pcr1.stride, cw_p, ch_p, cfx1, cfy1);
 
             if (has_l0) {
               if (wt && ls_hdr.use_weight == 2) {
@@ -1598,12 +2000,16 @@ void h264_spu_recon_rows(const h264_spu_job_t *j)
         ls_left_cr[r] = mb_cr_dst[r * H264_LS_STRIDE_C + 7];
       }
 
-      /* Copy MB into outbound batch slot */
-      for (int r = 0; r < 16; r++)
-        memcpy(ls_out[out_buf][batch_n].y[r], mb_y_dst + r * H264_LS_STRIDE_Y, 16 * 2);
+      /* Copy MB into outbound batch slot (mb_*_dst are 16-byte aligned) */
+      for (int r = 0; r < 16; r++) {
+        const vec_ushort8 *sp = (const vec_ushort8 *)(mb_y_dst + r * H264_LS_STRIDE_Y);
+        vec_ushort8 *dp = (vec_ushort8 *)ls_out[out_buf][batch_n].y[r];
+        dp[0] = sp[0];
+        dp[1] = sp[1];
+      }
       for (int r = 0; r < 8; r++) {
-        memcpy(ls_out[out_buf][batch_n].cb[r], mb_cb_dst + r * H264_LS_STRIDE_C, 8 * 2);
-        memcpy(ls_out[out_buf][batch_n].cr[r], mb_cr_dst + r * H264_LS_STRIDE_C, 8 * 2);
+        *(vec_ushort8 *)ls_out[out_buf][batch_n].cb[r] = *(const vec_ushort8 *)(mb_cb_dst + r * H264_LS_STRIDE_C);
+        *(vec_ushort8 *)ls_out[out_buf][batch_n].cr[r] = *(const vec_ushort8 *)(mb_cr_dst + r * H264_LS_STRIDE_C);
       }
       batch_n++;
 
@@ -1619,8 +2025,6 @@ void h264_spu_recon_rows(const h264_spu_job_t *j)
     if (put_inflight[1]) spu_dma_wait(TAG_PUT1);
     rr_finish(&rr);
   }
-
-  (void)ls_idct_tmp;
 }
 
 #else /* Portable Host Reference Entry Point (used for bit-exact verification) */
@@ -1662,9 +2066,9 @@ void h264_host_recon_frame(uint16_t *cur_y, uint16_t *cur_cb, uint16_t *cur_cr,
       h264_rec_mb_t mh;
       rr_read(&rr, &mh, sizeof(mh));
 
-      uint16_t *mb_y_dst  = &ly[1][1];
-      uint16_t *mb_cb_dst = &lcb[1][1];
-      uint16_t *mb_cr_dst = &lcr[1][1];
+      uint16_t *mb_y_dst  = &ly[1][H264_LS_ORIG_X];
+      uint16_t *mb_cb_dst = &lcb[1][H264_LS_ORIG_X];
+      uint16_t *mb_cr_dst = &lcr[1][H264_LS_ORIG_X];
 
       if (mh.mb_type == H264_MB_INTRA_PCM) {
         for (int r = 0; r < 16; r++) rr_read(&rr, mb_y_dst + r * H264_LS_STRIDE_Y, 32);
@@ -1765,20 +2169,20 @@ void h264_host_recon_frame(uint16_t *cur_y, uint16_t *cur_cb, uint16_t *cur_cr,
         }
       } else {
         if (mb_x > 0) {
-          for (int y = 0; y < 16; y++) ly[1 + y][0] = cur_y[(mb_y * 16 + y) * ls_y_px + mb_x * 16 - 1];
+          for (int y = 0; y < 16; y++) ly[1 + y][H264_LS_ORIG_X - 1] = cur_y[(mb_y * 16 + y) * ls_y_px + mb_x * 16 - 1];
           for (int y = 0; y < 8; y++) {
-            lcb[1 + y][0] = cur_cb[(mb_y * 8 + y) * ls_c_px + mb_x * 8 - 1];
-            lcr[1 + y][0] = cur_cr[(mb_y * 8 + y) * ls_c_px + mb_x * 8 - 1];
+            lcb[1 + y][H264_LS_ORIG_X - 1] = cur_cb[(mb_y * 8 + y) * ls_c_px + mb_x * 8 - 1];
+            lcr[1 + y][H264_LS_ORIG_X - 1] = cur_cr[(mb_y * 8 + y) * ls_c_px + mb_x * 8 - 1];
           }
         }
         if (mb_y > 0) {
           int x0 = (mb_x > 0) ? (mb_x * 16 - 1) : 0;
           int x1 = (mb_x * 16 + 32 < pw) ? (mb_x * 16 + 31) : (pw - 1);
-          memcpy(&ly[0][mb_x > 0 ? 0 : 1], &cur_y[(mb_y * 16 - 1) * ls_y_px + x0], (size_t)(x1 - x0 + 1) * 2);
+          memcpy(&ly[0][mb_x > 0 ? (H264_LS_ORIG_X - 1) : H264_LS_ORIG_X], &cur_y[(mb_y * 16 - 1) * ls_y_px + x0], (size_t)(x1 - x0 + 1) * 2);
           int cx0 = (mb_x > 0) ? (mb_x * 8 - 1) : 0;
           int cx1 = (mb_x * 8 + 8 < cw) ? (mb_x * 8 + 7) : (cw - 1);
-          memcpy(&lcb[0][mb_x > 0 ? 0 : 1], &cur_cb[(mb_y * 8 - 1) * ls_c_px + cx0], (size_t)(cx1 - cx0 + 1) * 2);
-          memcpy(&lcr[0][mb_x > 0 ? 0 : 1], &cur_cr[(mb_y * 8 - 1) * ls_c_px + cx0], (size_t)(cx1 - cx0 + 1) * 2);
+          memcpy(&lcb[0][mb_x > 0 ? (H264_LS_ORIG_X - 1) : H264_LS_ORIG_X], &cur_cb[(mb_y * 8 - 1) * ls_c_px + cx0], (size_t)(cx1 - cx0 + 1) * 2);
+          memcpy(&lcr[0][mb_x > 0 ? (H264_LS_ORIG_X - 1) : H264_LS_ORIG_X], &cur_cr[(mb_y * 8 - 1) * ls_c_px + cx0], (size_t)(cx1 - cx0 + 1) * 2);
         }
         h264_rec_intra_t ir;
         rr_read(&rr, &ir, sizeof(ir));

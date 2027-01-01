@@ -714,9 +714,13 @@ SPU_H264_HDRS := src/arch/ps3/spu_h264/h264_spu_job.h \
 	src/arch/ps3/spu_hevc/spu_dma.h
 SPU_H264_CFLAGS := -Wall -Wextra -Werror -std=gnu99 -I$(PS3DEV)/spu/include -I$(C)/src/arch/ps3/spu_h264
 
-$(BUILDDIR)/spu_h264.elf: $(SPU_H264_SRCS) $(SPU_H264_HDRS) Makefile
+$(BUILDDIR)/spu_h264_recon.o: src/arch/ps3/spu_h264/h264_spu_recon.c $(SPU_H264_HDRS) Makefile
 	@mkdir -p $(dir $@)
-	$(SPU_CC) -O3 $(SPU_H264_CFLAGS) $(addprefix $(C)/,$(SPU_H264_SRCS)) -L$(PS3DEV)/spu/lib -lsputhread -o $@.unstripped
+	$(SPU_CC) -O2 $(SPU_H264_CFLAGS) -c $(C)/$< -o $@
+
+$(BUILDDIR)/spu_h264.elf: $(filter-out src/arch/ps3/spu_h264/h264_spu_recon.c,$(SPU_H264_SRCS)) $(BUILDDIR)/spu_h264_recon.o $(SPU_H264_HDRS) Makefile
+	@mkdir -p $(dir $@)
+	$(SPU_CC) -O3 $(SPU_H264_CFLAGS) $(addprefix $(C)/,$(filter-out src/arch/ps3/spu_h264/h264_spu_recon.c,$(SPU_H264_SRCS))) $(BUILDDIR)/spu_h264_recon.o -L$(PS3DEV)/spu/lib -lsputhread -o $@.unstripped
 	$(SPU_STRIP) -s -o $@ $@.unstripped
 
 $(BUILDDIR)/src/arch/ps3/ps3_h264_spu_bin.o: src/arch/ps3/ps3_h264_spu_bin.S $(BUILDDIR)/spu_h264.elf Makefile

@@ -55,7 +55,7 @@ extern void ff_ps3_h264_attach(AVCodecContext *avctx, void *recon_cb, void *rec_
 #define H264_CELL_POOL_MAX_SLOTS 8
 #define H264_MB_ROUND_UP(x)      (((size_t)(x) + 0xFFFFFu) & ~(size_t)0xFFFFFu)
 #define H264_PITCH_ALIGN(x)      (((x) + 63) & ~63)
-#define H264_HI10_BUILD_MARKER   "H264-Hi10-SPURec-CELL-p2-clean (" __DATE__ " " __TIME__ ")"
+#define H264_HI10_BUILD_MARKER   "H264-Hi10-SPURec-SIMD-clean (" __DATE__ " " __TIME__ ")"
 
 extern volatile uint32_t glw_ps3_frame_hb;
 extern volatile uint32_t glw_ps3_phase;
