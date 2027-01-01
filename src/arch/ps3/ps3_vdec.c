@@ -1427,6 +1427,7 @@ video_ps3_vdec_codec_create(media_codec_t *mc, const media_codec_params_t *mcp,
   int r;
   int crop_right = 0;
   int crop_bottom = 0;
+  int sps_level = 0;
 
   switch(mc->codec_id) {
   case AV_CODEC_ID_WMV3:
@@ -1518,6 +1519,7 @@ video_ps3_vdec_codec_create(media_codec_t *mc, const media_codec_params_t *mcp,
 	TRACE(TRACE_DEBUG, "VDEC", "Dumping SPS");
 	int too_big_refframes = 0;
         int mb_height = 0;
+        int unsupported_profile = 0;
 	for(int i = 0; i < H264_PARSER_NUM_SPS; i++) {
 	  const h264_sps_t *s = &hp.sps_array[i];
 	  if(!s->present)
@@ -1537,6 +1539,14 @@ video_ps3_vdec_codec_create(media_codec_t *mc, const media_codec_params_t *mcp,
                 s->crop_top,
                 s->crop_bottom);
 
+          if(s->profile >= AV_PROFILE_H264_HIGH_10 &&
+             s->profile != AV_PROFILE_H264_CONSTRAINED_BASELINE) {
+            unsupported_profile = s->profile;
+            break;
+          }
+          if(!sps_level && s->level > 0)
+            sps_level = s->level;
+
           crop_right  = s->crop_right;
           crop_bottom = s->crop_bottom;
 
@@ -1548,6 +1558,12 @@ video_ps3_vdec_codec_create(media_codec_t *mc, const media_codec_params_t *mcp,
           mb_height = s->mb_height;
 	}
 	h264_parser_fini(&hp);
+
+	if(unsupported_profile) {
+	  TRACE(TRACE_DEBUG, "VDEC",
+		"Refusing to play h264 SPS profile %d", unsupported_profile);
+	  return 1; // No 10bit support
+	}
 
 	if(too_big_refframes) {
 	  notify_add(mp->mp_prop_notifications, NOTIFY_WARNING, NULL, 10,
@@ -1667,8 +1683,11 @@ video_ps3_vdec_codec_create(media_codec_t *mc, const media_codec_params_t *mcp,
   }
 
   if(mcp != NULL) {
-    vdd->level_major = mcp->level / 10;
-    vdd->level_minor = mcp->level % 10;
+    int lvl = (mcp->level > 0) ? mcp->level : sps_level;
+    if(lvl > 0) {
+      vdd->level_major = lvl / 10;
+      vdd->level_minor = lvl % 10;
+    }
     vdd->filter_aud = mcp->broken_aud_placement;
   }
 
