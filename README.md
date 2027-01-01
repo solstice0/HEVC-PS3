@@ -6,14 +6,15 @@
 [![Title ID](https://img.shields.io/badge/Title%20ID-HTSS00005-purple.svg)](https://rpcs3.net/)
 [![License](https://img.shields.io/badge/License-GPLv3-red.svg)](LICENSE)
 
-**Movian MOD** (`solstice0/Movian-MOD`) is a PlayStation 3 fork of [HEVC-PS3](https://github.com/fendimaharsi0-sketch/HEVC-PS3) (originally Movian / Showtime) focused on Cell SPU-accelerated video decoding with zero-copy planar output to the **RSX GPU** (`'CELL'` / `GCM_LOCATION_CELL`).
+**Movian MOD** (`solstice0/Movian-MOD`) is a PlayStation 3 fork of [HEVC-PS3](https://github.com/fendimaharsi0-sketch/HEVC-PS3)  intended to be actively maintained and updated, with new features and improvements.
 
 In addition to upstream's Cell SPU **H.265 / HEVC** decoder, this fork adds:
 - Full Cell SPU **H.264 High 10** and **8-bit High@L5/L5.1** decoding (streams declined by Sony `cellVdec`)
 - **VP9 Profile 0** decoding up to 4K (via **TEE VP9 0.4.12**)
 - Hardware-accelerated **VC-1 Advanced Profile (AP@L3/L4)** via Sony `cellVdec` / `libsvc1d`
-- **Theora** / **Cinepak** FFmpeg decoders (`video/ogg` MIME mapping)
+- **Restored Legacy Formats** including Theora, Cinepak, etc. via FFmpeg decoders (`video/ogg` MIME mapping)
 - **Cg / `rsx-cgc`** RSX shaders (including CC/Vivid shaders)
+- **DLNA / UPnP** re-enabled by default (disabled in Cruslan's fork; safe to leave enabled on a local network)
 - **TMDB** metadata lookup enabled by default (TVDB disabled by default due to its legacy v1 API endpoint)
 - Removal of unused non-PS3/disabled source files and legacy PSL1GHT v1 code
 
@@ -52,6 +53,7 @@ In addition to upstream's Cell SPU **H.265 / HEVC** decoder, this fork adds:
 ## Other Fork Changes
 - **RSX Shaders:** Rewritten in Cg for the `rsx-cgc` RSXS ABI, including Color Correction / Vivid shaders (`glw_rsx`).
 - **Additional Codecs:** Enabled FFmpeg Theora and Cinepak video decoders plus `video/ogg` MIME mapping.
+- **DLNA / UPnP:** Re-enabled UPnP/DLNA renderer, SSDP multicast discovery, and the boot-time HTTP server on TCP port `42000` (`src/main.c`, `src/api/stpp.c`). This had been disabled by default in Cruslan's fork, though running it on a trusted local network is not really a security concern.
 - **Metadata:** Enabled TMDB lookup by default; disabled TVDB by default (legacy v1 endpoint).
 - **Cleanup:** Removed legacy PSL1GHT v1 `ps3_webpopup.c` and 23 unused non-PS3/disabled source files and Makefile entries.
 - **Codec Routing & UI:** Added `Cell-VP9: SPU acceleration active` notification and bypassed the unaccelerated-VP9 modal warning when `ps3_vp9` claims a stream.
@@ -107,7 +109,7 @@ make -j$(nproc) pkg
 ## Credits & Acknowledgements
 
 - **Original Creator & Architect:** [Andreas Öman](https://github.com/andoma) ([Lonelycoder AB](https://movian.tv/)) — Creator of Showtime / Movian and primary architect of the media player, GLW GUI engine, and core playback pipeline.
-- **PlayStation 3 Modernization & PSL1GHT v2 Port:** [Cruslan](https://github.com/Cruslan) — Port to modern PSL1GHT v2, monolithic single-stage build system, FFmpeg 9.0 migration, RSX command buffer stabilization, multi-format media engine expansion, memory safety hardening, and Cell PPE/SPE pipeline tuning.
+- **PlayStation 3 Modernization & PSL1GHT v2 Port:** [Cruslan](https://github.com/Cruslan) ([movian](https://github.com/cruslan/movian)) — Port to modern PSL1GHT v2, monolithic single-stage build system, FFmpeg 9.0 migration, RSX command buffer stabilization, multi-format media engine expansion, memory safety hardening, and Cell PPE/SPE pipeline tuning.
 - **Experimental HEVC SPU & RSX Decoder:** [fendimaharsi0-sketch](https://github.com/fendimaharsi0-sketch) ([HEVC-PS3](https://github.com/fendimaharsi0-sketch/HEVC-PS3)) — Upstream base fork and HEVC Cell SPU/RSX offload decoder. Please include clear attribution if you port or modify the SPU/RSX HEVC decoder for another player or project.
 - **VP9 Cell SPU Decoder & H.264 Reference:** [TEE / TheErsysEnding](https://github.com/TheErsysEnding) ([TEE-Decoder-PS3](https://github.com/TheErsysEnding/TEE-Decoder-PS3)) — `tee_vp9` v0.4.12 Cell SPU VP9 decoder (integrated verbatim in `src/arch/ps3/tee_vp9/`) and H.264 Stage A/B motion, `bS`, and CABAC structure reference.
 - **libvpx / WebM Project:** Reference VP9 routines and tables contained inside `tv9_spu_images.c` (see [`libvpx.LICENSE`](src/arch/ps3/tee_vp9/libvpx.LICENSE), [`libvpx.PATENTS`](src/arch/ps3/tee_vp9/libvpx.PATENTS), and [`tee_vp9.NOTICE`](src/arch/ps3/tee_vp9/tee_vp9.NOTICE)).
