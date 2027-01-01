@@ -19,6 +19,7 @@
 
 void h264_spu_recon_rows(const h264_spu_job_t *j);
 void h264_spu_pack_rsx(const h264_spu_job_t *j);
+uint32_t h264_spu_pix_rows(const h264_spu_job_t *j);
 
 static h264_spu_job_t ls_job __attribute__((aligned(128)));
 
@@ -60,6 +61,9 @@ int main(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3)
         break;
       case H264_SPU_CMD_PACK_RSX:
         h264_spu_pack_rsx(&ls_job);
+        break;
+      case H264_SPU_CMD_PIX_ROWS:
+        status = h264_spu_pix_rows(&ls_job);
         break;
       default:
         status = 1;

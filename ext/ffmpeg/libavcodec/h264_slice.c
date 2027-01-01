@@ -2588,319 +2588,6 @@ static void er_add_slice(H264SliceContext *sl,
     }
 }
 
-static int ps3_h264_can_offload_slice(const H264Context *h, const H264SliceContext *sl)
-{
-    int l, i;
-    if (!h->ps3_recon_cb || !h->ps3_rec_buf_cb)
-        return 0;
-    if (!h->ps.sps || !h->ps.pps)
-        return 0;
-    if (h->ps.sps->bit_depth_luma != 10 || h->ps.sps->chroma_format_idc != 1)
-        return 0;
-    if (!h->ps.pps->cabac || sl->is_complex || h->ps.sps->transform_bypass)
-        return 0;
-    if (FRAME_MBAFF(h) || h->picture_structure != PICT_FRAME)
-        return 0;
-    if (h->nb_slice_ctx_queued != 1 || sl->mb_x != 0 || sl->mb_y != 0)
-        return 0;
-    if (h->mb_width < 1 || h->mb_width > 128 || h->mb_height < 1 || h->mb_height > 128)
-        return 0;
-    if (sl->ref_count[0] > H264_SPU_MAX_REFS || sl->ref_count[1] > H264_SPU_MAX_REFS)
-        return 0;
-    if ((sl->linesize & 15) || (sl->uvlinesize & 15))
-        return 0;
-    if (!h->cur_pic.f || !h->cur_pic.f->data[0] || !h->cur_pic.f->data[1] || !h->cur_pic.f->data[2])
-        return 0;
-    if (((uintptr_t)h->cur_pic.f->data[0] & 15) ||
-        ((uintptr_t)h->cur_pic.f->data[1] & 15) ||
-        ((uintptr_t)h->cur_pic.f->data[2] & 15))
-        return 0;
-    for (l = 0; l < sl->list_count && l < 2; l++) {
-        for (i = 0; i < (int)sl->ref_count[l]; i++) {
-            const H264Ref *ref = &sl->ref_list[l][i];
-            if (!ref->parent || !ref->parent->f ||
-                !ref->data[0] || !ref->data[1] || !ref->data[2])
-                return 0;
-            if (ref->parent->f->linesize[0] != sl->linesize ||
-                ref->parent->f->linesize[1] != sl->uvlinesize)
-                return 0;
-        }
-    }
-    return 1;
-}
-
-static void ps3_h264_fill_hdr(const H264Context *h, const H264SliceContext *sl,
-                              h264_spu_recon_hdr_t *hdr)
-{
-    int l, i, j;
-    memset(hdr, 0, sizeof(*hdr));
-    hdr->ref_ls[0]         = sl->linesize;
-    hdr->ref_ls[1]         = sl->uvlinesize;
-    hdr->use_weight        = sl->pwt.use_weight;
-    hdr->use_weight_chroma = sl->pwt.use_weight_chroma;
-    hdr->luma_log2_denom   = sl->pwt.luma_log2_weight_denom;
-    hdr->chroma_log2_denom = sl->pwt.chroma_log2_weight_denom;
-    for (l = 0; l < sl->list_count && l < 2; l++) {
-        for (i = 0; i < (int)sl->ref_count[l] && i < H264_SPU_MAX_REFS; i++) {
-            const H264Ref *ref = &sl->ref_list[l][i];
-            hdr->ref_ea[l][i][0] = (uint64_t)(uintptr_t)ref->data[0];
-            hdr->ref_ea[l][i][1] = (uint64_t)(uintptr_t)ref->data[1];
-            hdr->ref_ea[l][i][2] = (uint64_t)(uintptr_t)ref->data[2];
-            hdr->luma_weight[l][i][0]       = (int16_t)sl->pwt.luma_weight[i][l][0];
-            hdr->luma_weight[l][i][1]       = (int16_t)sl->pwt.luma_weight[i][l][1];
-            hdr->chroma_weight[l][i][0][0]  = (int16_t)sl->pwt.chroma_weight[i][l][0][0];
-            hdr->chroma_weight[l][i][0][1]  = (int16_t)sl->pwt.chroma_weight[i][l][0][1];
-            hdr->chroma_weight[l][i][1][0]  = (int16_t)sl->pwt.chroma_weight[i][l][1][0];
-            hdr->chroma_weight[l][i][1][1]  = (int16_t)sl->pwt.chroma_weight[i][l][1][1];
-        }
-    }
-    if (sl->pwt.use_weight == 2) {
-        for (i = 0; i < H264_SPU_MAX_REFS; i++)
-            for (j = 0; j < H264_SPU_MAX_REFS; j++)
-                hdr->implicit_weight[i][j] = (int16_t)sl->pwt.implicit_weight[i][j][0];
-    }
-}
-
-static inline int ps3_blk_fits_i16(const int32_t *src, int n)
-{
-    int k;
-    for (k = 0; k < n; k++)
-        if (src[k] < -32768 || src[k] > 32767)
-            return 0;
-    return 1;
-}
-
-static void ps3_emit_part(const H264SliceContext *sl, h264_rec_part_t *pt,
-                          int n, int x0, int y0, int w, int h, int l0, int l1)
-{
-    int r0 = l0 ? sl->ref_cache[0][scan8[n]] : -1;
-    int r1 = l1 ? sl->ref_cache[1][scan8[n]] : -1;
-    int wt = 0;
-    if (sl->pwt.use_weight == 1)
-        wt = 1;
-    else if (sl->pwt.use_weight == 2 && l0 && l1 && r0 >= 0 && r1 >= 0 &&
-             sl->pwt.implicit_weight[r0][r1][0] != 32)
-        wt = 1;
-    pt->flags = (uint8_t)((l0 ? H264_PART_L0 : 0) |
-                          (l1 ? H264_PART_L1 : 0) |
-                          (wt ? H264_PART_WEIGHTED : 0));
-    pt->ref0  = (int8_t)r0;
-    pt->ref1  = (int8_t)r1;
-    pt->x0    = (uint8_t)x0;
-    pt->y0    = (uint8_t)y0;
-    pt->w     = (uint8_t)w;
-    pt->h     = (uint8_t)h;
-    pt->pad   = 0;
-    pt->mv0x  = l0 ? (int16_t)sl->mv_cache[0][scan8[n]][0] : 0;
-    pt->mv0y  = l0 ? (int16_t)sl->mv_cache[0][scan8[n]][1] : 0;
-    pt->mv1x  = l1 ? (int16_t)sl->mv_cache[1][scan8[n]][0] : 0;
-    pt->mv1y  = l1 ? (int16_t)sl->mv_cache[1][scan8[n]][1] : 0;
-}
-
-static int ps3_emit_blk(uint8_t *dst, uint32_t cap, uint32_t *pos,
-                        int32_t *blk, int blk_idx, int is_8x8, int dc_only)
-{
-    int n = is_8x8 ? 64 : 16;
-    h264_rec_blk_t bh;
-    bh.blk_idx = (uint8_t)blk_idx;
-    bh.pad     = 0;
-    if (dc_only) {
-        if (*pos + sizeof(bh) + 4u > cap) return -1;
-        bh.flags   = (uint8_t)(H264_BLK_DC_ONLY | (is_8x8 ? H264_BLK_8X8 : 0));
-        bh.n_elems = 1;
-        memcpy(dst + *pos, &bh, sizeof(bh)); *pos += sizeof(bh);
-        memcpy(dst + *pos, &blk[0], 4u);     *pos += 4u;
-        blk[0] = 0;
-    } else if (ps3_blk_fits_i16(blk, n)) {
-        int16_t tmp[64];
-        int k;
-        if (*pos + sizeof(bh) + (uint32_t)n * 2u > cap) return -1;
-        for (k = 0; k < n; k++) tmp[k] = (int16_t)blk[k];
-        bh.flags   = (uint8_t)(is_8x8 ? H264_BLK_8X8 : 0);
-        bh.n_elems = (uint8_t)n;
-        memcpy(dst + *pos, &bh, sizeof(bh));        *pos += sizeof(bh);
-        memcpy(dst + *pos, tmp, (uint32_t)n * 2u);  *pos += (uint32_t)n * 2u;
-        memset(blk, 0, (size_t)n * sizeof(int32_t));
-    } else {
-        if (*pos + sizeof(bh) + (uint32_t)n * 4u > cap) return -1;
-        bh.flags   = (uint8_t)(H264_BLK_I32 | (is_8x8 ? H264_BLK_8X8 : 0));
-        bh.n_elems = (uint8_t)n;
-        memcpy(dst + *pos, &bh, sizeof(bh));        *pos += sizeof(bh);
-        memcpy(dst + *pos, blk, (uint32_t)n * 4u);  *pos += (uint32_t)n * 4u;
-        memset(blk, 0, (size_t)n * sizeof(int32_t));
-    }
-    return 0;
-}
-
-static int ps3_emit_mb(const H264Context *h, H264SliceContext *sl,
-                       uint8_t *buf, uint32_t cap, uint32_t *pos)
-{
-    const int mb_xy   = sl->mb_xy;
-    const int mb_type = h->cur_pic.mb_type[mb_xy];
-    int32_t *mb32     = (int32_t *)sl->mb;
-    uint32_t hdr_pos  = *pos;
-    h264_rec_mb_t mh;
-    uint32_t mask = 0;
-    uint32_t mask_pos = 0;
-    int i, j;
-
-    h->list_counts[mb_xy] = sl->list_count;
-
-    if (*pos + sizeof(mh) + 2048u > cap)
-        return -1;
-
-    memset(&mh, 0, sizeof(mh));
-    *pos += sizeof(mh);
-
-    if (IS_INTRA_PCM(mb_type)) {
-        GetBitContext gb;
-        uint16_t pcm[384];
-        mh.mb_type = H264_MB_INTRA_PCM;
-        init_get_bits(&gb, sl->intra_pcm_ptr, 384 * 10);
-        for (i = 0; i < 384; i++)
-            pcm[i] = (uint16_t)get_bits(&gb, 10);
-        memcpy(buf + *pos, pcm, sizeof(pcm));
-        *pos += sizeof(pcm);
-        memcpy(buf + hdr_pos, &mh, sizeof(mh));
-        return 0;
-    }
-
-    if (IS_INTRA(mb_type)) {
-        h264_rec_intra_t ir;
-        memset(&ir, 0, sizeof(ir));
-        ir.tl_avail    = (uint16_t)sl->topleft_samples_available;
-        ir.tr_avail    = (uint16_t)sl->topright_samples_available;
-        ir.chroma_mode = (uint8_t)sl->chroma_pred_mode;
-
-        if (IS_INTRA4x4(mb_type)) {
-            if (IS_8x8DCT(mb_type)) {
-                mh.mb_type = H264_MB_INTRA_8x8;
-                for (i = 0; i < 16; i += 4)
-                    ir.modes[i >> 2] = (uint8_t)sl->intra4x4_pred_mode_cache[scan8[i]];
-            } else {
-                mh.mb_type = H264_MB_INTRA_4x4;
-                for (i = 0; i < 16; i++)
-                    ir.modes[i] = (uint8_t)sl->intra4x4_pred_mode_cache[scan8[i]];
-            }
-        } else {
-            mh.mb_type  = H264_MB_INTRA_16x16;
-            ir.modes[0] = (uint8_t)sl->intra16x16_pred_mode;
-            if (sl->non_zero_count_cache[scan8[LUMA_DC_BLOCK_INDEX]]) {
-                h->h264dsp.luma_dc_dequant_idct(sl->mb, sl->mb_luma_dc[0],
-                                                h->ps.pps->dequant4_coeff[0][sl->qscale][0]);
-            }
-        }
-        memcpy(buf + *pos, &ir, sizeof(ir));
-        *pos += sizeof(ir);
-    } else {
-        h264_rec_part_t parts[16];
-        int np = 0;
-        mh.mb_type = H264_MB_INTER;
-        if (IS_16X16(mb_type)) {
-            ps3_emit_part(sl, &parts[np++], 0, 0, 0, 16, 16,
-                          IS_DIR(mb_type, 0, 0), IS_DIR(mb_type, 0, 1));
-        } else if (IS_16X8(mb_type)) {
-            ps3_emit_part(sl, &parts[np++], 0, 0, 0, 16, 8,
-                          IS_DIR(mb_type, 0, 0), IS_DIR(mb_type, 0, 1));
-            ps3_emit_part(sl, &parts[np++], 8, 0, 8, 16, 8,
-                          IS_DIR(mb_type, 1, 0), IS_DIR(mb_type, 1, 1));
-        } else if (IS_8X16(mb_type)) {
-            ps3_emit_part(sl, &parts[np++], 0, 0, 0, 8, 16,
-                          IS_DIR(mb_type, 0, 0), IS_DIR(mb_type, 0, 1));
-            ps3_emit_part(sl, &parts[np++], 4, 8, 0, 8, 16,
-                          IS_DIR(mb_type, 1, 0), IS_DIR(mb_type, 1, 1));
-        } else {
-            for (i = 0; i < 4; i++) {
-                int st = sl->sub_mb_type[i];
-                int n  = 4 * i;
-                int x0 = (i & 1) * 8;
-                int y0 = (i & 2) * 4;
-                int l0 = IS_DIR(st, 0, 0);
-                int l1 = IS_DIR(st, 0, 1);
-                if (IS_SUB_8X8(st)) {
-                    ps3_emit_part(sl, &parts[np++], n, x0, y0, 8, 8, l0, l1);
-                } else if (IS_SUB_8X4(st)) {
-                    ps3_emit_part(sl, &parts[np++], n,     x0, y0,     8, 4, l0, l1);
-                    ps3_emit_part(sl, &parts[np++], n + 2, x0, y0 + 4, 8, 4, l0, l1);
-                } else if (IS_SUB_4X8(st)) {
-                    ps3_emit_part(sl, &parts[np++], n,     x0,     y0, 4, 8, l0, l1);
-                    ps3_emit_part(sl, &parts[np++], n + 1, x0 + 4, y0, 4, 8, l0, l1);
-                } else {
-                    for (j = 0; j < 4; j++)
-                        ps3_emit_part(sl, &parts[np++], n + j,
-                                      x0 + (j & 1) * 4, y0 + (j & 2) * 2, 4, 4, l0, l1);
-                }
-            }
-        }
-        mh.n_parts = (uint8_t)np;
-        memcpy(buf + *pos, parts, (size_t)np * sizeof(h264_rec_part_t));
-        *pos += (uint32_t)np * (uint32_t)sizeof(h264_rec_part_t);
-    }
-
-    int has_chroma = (sl->cbp & 0x30) != 0;
-    if (has_chroma) {
-        if (sl->non_zero_count_cache[scan8[CHROMA_DC_BLOCK_INDEX + 0]])
-            h->h264dsp.chroma_dc_dequant_idct(sl->mb + (16 * 16 * 1 << 1),
-                                              h->ps.pps->dequant4_coeff[IS_INTRA(mb_type) ? 1 : 4][sl->chroma_qp[0]][0]);
-        if (sl->non_zero_count_cache[scan8[CHROMA_DC_BLOCK_INDEX + 1]])
-            h->h264dsp.chroma_dc_dequant_idct(sl->mb + (16 * 16 * 2 << 1),
-                                              h->ps.pps->dequant4_coeff[IS_INTRA(mb_type) ? 2 : 5][sl->chroma_qp[1]][0]);
-    }
-
-    mask_pos = *pos;
-    *pos += 4u;
-
-    if (IS_8x8DCT(mb_type)) {
-        for (i = 0; i < 16; i += 4) {
-            int nnz = sl->non_zero_count_cache[scan8[i]];
-            if (nnz) {
-                int dc = (nnz == 1 && mb32[i * 16]);
-                if (ps3_emit_blk(buf, cap, pos, mb32 + i * 16, i, 1, dc) < 0) return -1;
-                mask |= (1u << i);
-            }
-        }
-    } else if (IS_INTRA16x16(mb_type)) {
-        for (i = 0; i < 16; i++) {
-            int nnz = sl->non_zero_count_cache[scan8[i]];
-            if (nnz || mb32[i * 16]) {
-                if (ps3_emit_blk(buf, cap, pos, mb32 + i * 16, i, 0, !nnz) < 0) return -1;
-                mask |= (1u << i);
-            }
-        }
-    } else {
-        for (i = 0; i < 16; i++) {
-            int nnz = sl->non_zero_count_cache[scan8[i]];
-            if (nnz) {
-                int dc = (nnz == 1 && mb32[i * 16]);
-                if (ps3_emit_blk(buf, cap, pos, mb32 + i * 16, i, 0, dc) < 0) return -1;
-                mask |= (1u << i);
-            }
-        }
-    }
-
-    if (has_chroma) {
-        for (j = 1; j < 3; j++) {
-            for (i = j * 16; i < j * 16 + 4; i++) {
-                int nnz = sl->non_zero_count_cache[scan8[i]];
-                if (nnz || mb32[i * 16]) {
-                    int bi = (j == 1 ? 16 : 20) + (i - j * 16);
-                    if (ps3_emit_blk(buf, cap, pos, mb32 + i * 16, bi, 0, !nnz) < 0) return -1;
-                    mask |= (1u << bi);
-                }
-            }
-        }
-    }
-
-    if (mask) {
-        mh.has_residual = 1;
-        memcpy(buf + mask_pos, &mask, 4u);
-    } else {
-        *pos = mask_pos;
-    }
-
-    memcpy(buf + hdr_pos, &mh, sizeof(mh));
-    return 0;
-}
 
 static int decode_slice(struct AVCodecContext *avctx, void *arg)
 {
@@ -2911,12 +2598,6 @@ static int decode_slice(struct AVCodecContext *avctx, void *arg)
     int ret;
     const int do_prof = ff_h264_ppc_prof.enabled && h->pixel_shift;
     uint64_t slice_t0 = do_prof ? h264_read_tb() : 0;
-    uint8_t *spu_rec_buf = NULL;
-    h264_spu_row_entry_t *spu_row_tab = NULL;
-    uint32_t spu_rec_cap = 0, spu_rec_pos = 0, spu_row_start_pos = 0;
-    uint32_t spu_band_y0 = 0;
-    int spu_active = 0;
-    h264_spu_recon_hdr_t spu_hdr;
 
     sl->linesize   = h->cur_pic_ptr->f->linesize[0];
     sl->uvlinesize = h->cur_pic_ptr->f->linesize[1];
@@ -2946,32 +2627,175 @@ static int decode_slice(struct AVCodecContext *avctx, void *arg)
     }
 
     if (h->ps.pps->cabac) {
+        const uint8_t *cabac_data;
+        int cabac_size;
+
         /* realign */
         align_get_bits(&sl->gb);
+        cabac_data = sl->gb.buffer + get_bits_count(&sl->gb) / 8;
+        cabac_size = (get_bits_left(&sl->gb) + 7) / 8;
 
-        /* init cabac */
-        ret = ff_init_cabac_decoder(&sl->cabac,
-                              sl->gb.buffer + get_bits_count(&sl->gb) / 8,
-                              (get_bits_left(&sl->gb) + 7) / 8);
-        if (ret < 0)
-            return ret;
+        /* Option 1: Full Cell SPU decode (CABAC SPE 0 + Stage A/Recon/Deblock SPEs 1..5) */
+        if (h->ps3_full_slice_cb && h->ps3_recon_opaque && cabac_size > 0 &&
+            (sl->slice_type_nos == AV_PICTURE_TYPE_I ||
+             sl->slice_type_nos == AV_PICTURE_TYPE_P ||
+             sl->slice_type_nos == AV_PICTURE_TYPE_B) &&
+            h->ps.sps && h->ps.pps &&
+            h->ps.sps->bit_depth_luma == 10 && h->ps.sps->chroma_format_idc == 1 &&
+            !sl->is_complex && !h->ps.sps->transform_bypass &&
+            !FRAME_MBAFF(h) && h->picture_structure == PICT_FRAME &&
+            h->nb_slice_ctx_queued == 1 && sl->mb_x == 0 && sl->mb_y == 0 &&
+            h->mb_width >= 1 && h->mb_width <= 128 &&
+            h->mb_height >= 1 && h->mb_height <= 128 &&
+            sl->ref_count[0] <= H264_PIX_MAX_REFS &&
+            sl->ref_count[1] <= H264_PIX_MAX_REFS &&
+            !(sl->linesize & 15) && !(sl->uvlinesize & 15) &&
+            h->cur_pic.f && h->cur_pic.f->data[0] && h->cur_pic.f->data[1] && h->cur_pic.f->data[2] &&
+            !((uintptr_t)h->cur_pic.f->data[0] & 15) &&
+            !((uintptr_t)h->cur_pic.f->data[1] & 15) &&
+            !((uintptr_t)h->cur_pic.f->data[2] & 15) &&
+            (sl->slice_type_nos != AV_PICTURE_TYPE_B || h->ps.sps->direct_8x8_inference_flag)) {
+            int ok = 1, l, i, j;
+            for (l = 0; l < sl->list_count && l < 2 && ok; l++) {
+                for (i = 0; i < (int)sl->ref_count[l]; i++) {
+                    const H264Ref *ref = &sl->ref_list[l][i];
+                    int dpbi;
+                    if (!ref->parent || !ref->parent->f ||
+                        !ref->data[0] || !ref->data[1] || !ref->data[2] ||
+                        ref->parent->f->linesize[0] != sl->linesize ||
+                        ref->parent->f->linesize[1] != sl->uvlinesize) {
+                        ok = 0;
+                        break;
+                    }
+                    dpbi = (int)(ref->parent - h->DPB);
+                    if (dpbi < 0 || dpbi >= H264_MAX_PICTURE_COUNT) {
+                        ok = 0;
+                        break;
+                    }
+                }
+            }
+            const H264Picture *col_pic = NULL;
+            if (ok && sl->slice_type_nos == AV_PICTURE_TYPE_B) {
+                if (sl->ref_count[1] < 1 || !sl->ref_list[1][0].parent ||
+                    !sl->ref_list[1][0].parent->mb_type ||
+                    !sl->ref_list[1][0].parent->motion_val[0] ||
+                    !sl->ref_list[1][0].parent->motion_val[1] ||
+                    !sl->ref_list[1][0].parent->ref_index[0] ||
+                    !sl->ref_list[1][0].parent->ref_index[1]) {
+                    ok = 0;
+                } else {
+                    col_pic = sl->ref_list[1][0].parent;
+                }
+            }
+            if (ok && (!h->cur_pic.mb_type || !h->cur_pic.motion_val[0] || !h->cur_pic.motion_val[1] ||
+                       !h->cur_pic.ref_index[0] || !h->cur_pic.ref_index[1])) {
+                ok = 0;
+            }
+            if (ok) {
+                ps3_h264_full_slice_cb_t fcb = (ps3_h264_full_slice_cb_t)h->ps3_full_slice_cb;
+                ps3_h264_full_slice_desc_t fdesc;
+                memset(&fdesc, 0, sizeof(fdesc));
+                fdesc.slice_type           = sl->slice_type_nos;
+                fdesc.slice_qp             = sl->qscale;
+                fdesc.cabac_init_idc       = sl->cabac_init_idc;
+                fdesc.mb_w                 = h->mb_width;
+                fdesc.mb_h                 = h->mb_height;
+                fdesc.width                = h->mb_width * 16;
+                fdesc.height               = h->mb_height * 16;
+                fdesc.bit_depth            = 10;
+                fdesc.num_ref[0]           = (sl->list_count > 0) ? (int)sl->ref_count[0] : 0;
+                fdesc.num_ref[1]           = (sl->list_count > 1) ? (int)sl->ref_count[1] : 0;
+                fdesc.direct_spatial       = sl->direct_spatial_mv_pred;
+                fdesc.direct_8x8_inference = h->ps.sps->direct_8x8_inference_flag;
+                fdesc.transform_8x8_mode   = h->ps.pps->transform_8x8_mode;
+                fdesc.enable_deblock       = (orig_deblock != 0) ? 1 : 0;
+                fdesc.alpha_offset         = sl->slice_alpha_c0_offset;
+                fdesc.beta_offset          = sl->slice_beta_offset;
+                fdesc.x264_build_gt33      = (h->x264_build > 33U) ? 1 : 0;
+                fdesc.write_col            = (h->cur_pic_ptr && h->cur_pic_ptr->reference != 0) ? 1 : 0;
+                fdesc.use_weight           = sl->pwt.use_weight;
+                fdesc.use_weight_chroma    = sl->pwt.use_weight_chroma;
+                fdesc.luma_log2_denom      = sl->pwt.luma_log2_weight_denom;
+                fdesc.chroma_log2_denom    = sl->pwt.chroma_log2_weight_denom;
+                fdesc.ref_ls[0]            = sl->linesize;
+                fdesc.ref_ls[1]            = sl->uvlinesize;
+                fdesc.cur_ls[0]            = sl->linesize;
+                fdesc.cur_ls[1]            = sl->uvlinesize;
+                fdesc.mb_stride            = h->mb_stride;
+                fdesc.b_stride             = h->b_stride;
+                for (l = 0; l < sl->list_count && l < 2; l++) {
+                    for (i = 0; i < (int)sl->ref_count[l]; i++) {
+                        const H264Ref *ref = &sl->ref_list[l][i];
+                        fdesc.ref_ea[l][i][0] = (uint64_t)(uintptr_t)ref->data[0];
+                        fdesc.ref_ea[l][i][1] = (uint64_t)(uintptr_t)ref->data[1];
+                        fdesc.ref_ea[l][i][2] = (uint64_t)(uintptr_t)ref->data[2];
+                        fdesc.ref_id[l][i]    = (int16_t)(ref->parent - h->DPB);
+                        fdesc.luma_weight[l][i][0]      = (int16_t)sl->pwt.luma_weight[i][l][0];
+                        fdesc.luma_weight[l][i][1]      = (int16_t)sl->pwt.luma_weight[i][l][1];
+                        fdesc.chroma_weight[l][i][0][0] = (int16_t)sl->pwt.chroma_weight[i][l][0][0];
+                        fdesc.chroma_weight[l][i][0][1] = (int16_t)sl->pwt.chroma_weight[i][l][0][1];
+                        fdesc.chroma_weight[l][i][1][0] = (int16_t)sl->pwt.chroma_weight[i][l][1][0];
+                        fdesc.chroma_weight[l][i][1][1] = (int16_t)sl->pwt.chroma_weight[i][l][1][1];
+                    }
+                }
+                if (sl->pwt.use_weight == 2) {
+                    for (i = 0; i < H264_PIX_MAX_REFS; i++)
+                        for (j = 0; j < H264_PIX_MAX_REFS; j++)
+                            fdesc.implicit_weight[i][j] = (int16_t)sl->pwt.implicit_weight[i][j][0];
+                }
+                if (col_pic) {
+                    fdesc.col_present    = 1;
+                    fdesc.col_long_term  = col_pic->long_ref ? 1 : 0;
+                    fdesc.col_mb_stride  = col_pic->mb_stride;
+                    fdesc.col_b_stride   = h->b_stride;
+                    fdesc.col_mb_type_ea = (uint64_t)(uintptr_t)col_pic->mb_type;
+                    fdesc.col_mv_ea[0]   = (uint64_t)(uintptr_t)col_pic->motion_val[0];
+                    fdesc.col_mv_ea[1]   = (uint64_t)(uintptr_t)col_pic->motion_val[1];
+                    fdesc.col_ref_ea[0]  = (uint64_t)(uintptr_t)col_pic->ref_index[0];
+                    fdesc.col_ref_ea[1]  = (uint64_t)(uintptr_t)col_pic->ref_index[1];
+                    for (i = 0; i < H264_PIX_MAX_REFS; i++) {
+                        fdesc.dist_scale_factor[i]   = sl->dist_scale_factor[i];
+                        fdesc.map_col_to_list0[0][i] = sl->map_col_to_list0[0][i];
+                        fdesc.map_col_to_list0[1][i] = sl->map_col_to_list0[1][i];
+                    }
+                }
+                fdesc.cur_data_ea[0] = (uint64_t)(uintptr_t)h->cur_pic.f->data[0];
+                fdesc.cur_data_ea[1] = (uint64_t)(uintptr_t)h->cur_pic.f->data[1];
+                fdesc.cur_data_ea[2] = (uint64_t)(uintptr_t)h->cur_pic.f->data[2];
+                fdesc.cur_mb_type_ea = (uint64_t)(uintptr_t)h->cur_pic.mb_type;
+                fdesc.cur_mv_ea[0]   = (uint64_t)(uintptr_t)h->cur_pic.motion_val[0];
+                fdesc.cur_mv_ea[1]   = (uint64_t)(uintptr_t)h->cur_pic.motion_val[1];
+                fdesc.cur_ref_ea[0]  = (uint64_t)(uintptr_t)h->cur_pic.ref_index[0];
+                fdesc.cur_ref_ea[1]  = (uint64_t)(uintptr_t)h->cur_pic.ref_index[1];
+                memcpy(fdesc.scaling_matrix4, h->ps.pps->scaling_matrix4, sizeof(fdesc.scaling_matrix4));
+                memcpy(fdesc.scaling_matrix8[0], h->ps.pps->scaling_matrix8[0], 64);
+                memcpy(fdesc.scaling_matrix8[1], h->ps.pps->scaling_matrix8[3], 64);
+                memcpy(fdesc.chroma_qp_table[0], h->ps.pps->chroma_qp_table[0], 64);
+                memcpy(fdesc.chroma_qp_table[1], h->ps.pps->chroma_qp_table[1], 64);
+                fdesc.cabac_data  = cabac_data;
+                fdesc.cabac_bytes = (uint32_t)cabac_size;
 
-        ff_h264_init_cabac_states(h, sl);
-
-        if (ps3_h264_can_offload_slice(h, sl)) {
-            ps3_h264_rec_buf_cb_t get_buf = (ps3_h264_rec_buf_cb_t)h->ps3_rec_buf_cb;
-            spu_rec_buf = get_buf(h->ps3_recon_opaque, &spu_rec_cap, &spu_row_tab, (uint32_t)h->mb_height);
-            if (spu_rec_buf && spu_row_tab) {
-                ps3_h264_fill_hdr(h, sl, &spu_hdr);
-                spu_active = 1;
-                spu_rec_pos = 0;
-                spu_row_start_pos = 0;
-                spu_band_y0 = 0;
+                if (fcb(h->ps3_recon_opaque, &fdesc) == 0) {
+                    if (h->list_counts)
+                        memset(h->list_counts, sl->list_count, (size_t)h->mb_stride * (size_t)h->mb_height);
+                    if (do_prof)
+                        ff_h264_ppc_prof.mbs += (uint32_t)(h->mb_width * h->mb_height);
+                    sl->mb_x = 0;
+                    sl->mb_y = h->mb_height;
+                    er_add_slice(sl, sl->resync_mb_x, sl->resync_mb_y, -1,
+                                 h->mb_height, ER_MB_END);
+                    goto finish;
+                }
             }
         }
 
+        ret = ff_init_cabac_decoder(&sl->cabac, cabac_data, cabac_size);
+        if (ret < 0)
+            return ret;
+        ff_h264_init_cabac_states(h, sl);
+
         for (;;) {
-            int ret, eos;
+            int ret, eos = 0;
             if (sl->mb_x + sl->mb_y * h->mb_width >= sl->next_slice_idx) {
                 av_log(h->avctx, AV_LOG_ERROR, "Slice overlaps with next at %d\n",
                        sl->next_slice_idx);
@@ -2989,12 +2813,7 @@ static int decode_slice(struct AVCodecContext *avctx, void *arg)
             }
 
             if (ret >= 0) {
-                if (spu_active) {
-                    if (ps3_emit_mb(h, sl, spu_rec_buf, spu_rec_cap, &spu_rec_pos) < 0)
-                        return AVERROR(ENOMEM);
-                } else {
-                    ff_h264_hl_decode_mb(h, sl);
-                }
+                ff_h264_hl_decode_mb(h, sl);
                 if (do_prof)
                     ff_h264_ppc_prof.recon_tb += h264_read_tb() - t1;
             }
@@ -3024,7 +2843,7 @@ static int decode_slice(struct AVCodecContext *avctx, void *arg)
                 sl->cabac.bytestream > sl->cabac.bytestream_end + 2) {
                 er_add_slice(sl, sl->resync_mb_x, sl->resync_mb_y, sl->mb_x - 1,
                              sl->mb_y, ER_MB_END);
-                if (!spu_active && sl->mb_x >= lf_x_start)
+                if (sl->mb_x >= lf_x_start)
                     loop_filter(h, sl, lf_x_start, sl->mb_x + 1);
                 goto finish;
             }
@@ -3041,43 +2860,11 @@ static int decode_slice(struct AVCodecContext *avctx, void *arg)
             }
 
             if (++sl->mb_x >= h->mb_width) {
-                if (spu_active) {
-                    spu_row_tab[sl->mb_y].off   = spu_row_start_pos;
-                    spu_row_tab[sl->mb_y].bytes = spu_rec_pos - spu_row_start_pos;
-                    spu_row_start_pos = spu_rec_pos;
-                    if (spu_rec_cap - spu_rec_pos < (256u << 10) && sl->mb_y + 1 < h->mb_height) {
-                        ps3_h264_recon_cb_t rcb = (ps3_h264_recon_cb_t)h->ps3_recon_cb;
-                        ps3_h264_recon_desc_t desc;
-                        memset(&desc, 0, sizeof(desc));
-                        desc.width       = (uint32_t)h->mb_width * 16u;
-                        desc.height      = (uint32_t)h->mb_height * 16u;
-                        desc.mb_w        = (uint32_t)h->mb_width;
-                        desc.mb_h        = (uint32_t)h->mb_height;
-                        desc.bit_depth   = 10;
-                        desc.data[0]     = h->cur_pic.f->data[0];
-                        desc.data[1]     = h->cur_pic.f->data[1];
-                        desc.data[2]     = h->cur_pic.f->data[2];
-                        desc.linesize[0] = sl->linesize;
-                        desc.linesize[1] = sl->uvlinesize;
-                        desc.linesize[2] = sl->uvlinesize;
-                        desc.hdr         = &spu_hdr;
-                        desc.row_tab     = spu_row_tab;
-                        desc.rec_buf     = spu_rec_buf;
-                        desc.rec_bytes   = spu_rec_pos;
-                        desc.row_y0      = spu_band_y0;
-                        desc.row_y1      = (uint32_t)sl->mb_y + 1u;
-                        rcb(h->ps3_recon_opaque, &desc);
-                        spu_band_y0       = (uint32_t)sl->mb_y + 1u;
-                        spu_rec_pos       = 0;
-                        spu_row_start_pos = 0;
-                    }
-                } else {
-                    uint64_t dbt0 = do_prof ? h264_read_tb() : 0;
-                    loop_filter(h, sl, lf_x_start, sl->mb_x);
-                    if (do_prof)
-                        ff_h264_ppc_prof.deblock_tb += h264_read_tb() - dbt0;
-                    decode_finish_row(h, sl);
-                }
+                uint64_t dbt0 = do_prof ? h264_read_tb() : 0;
+                loop_filter(h, sl, lf_x_start, sl->mb_x);
+                if (do_prof)
+                    ff_h264_ppc_prof.deblock_tb += h264_read_tb() - dbt0;
+                decode_finish_row(h, sl);
                 sl->mb_x = lf_x_start = 0;
                 ++sl->mb_y;
                 if (FIELD_OR_MBAFF_PICTURE(h)) {
@@ -3092,40 +2879,7 @@ static int decode_slice(struct AVCodecContext *avctx, void *arg)
                         get_bits_count(&sl->gb), sl->gb.size_in_bits);
                 er_add_slice(sl, sl->resync_mb_x, sl->resync_mb_y, sl->mb_x - 1,
                              sl->mb_y, ER_MB_END);
-                if (spu_active) {
-                    if (sl->mb_y >= h->mb_height) {
-                        ps3_h264_recon_cb_t rcb = (ps3_h264_recon_cb_t)h->ps3_recon_cb;
-                        ps3_h264_recon_desc_t desc;
-                        int y;
-                        memset(&desc, 0, sizeof(desc));
-                        desc.width       = (uint32_t)h->mb_width * 16u;
-                        desc.height      = (uint32_t)h->mb_height * 16u;
-                        desc.mb_w        = (uint32_t)h->mb_width;
-                        desc.mb_h        = (uint32_t)h->mb_height;
-                        desc.bit_depth   = 10;
-                        desc.data[0]     = h->cur_pic.f->data[0];
-                        desc.data[1]     = h->cur_pic.f->data[1];
-                        desc.data[2]     = h->cur_pic.f->data[2];
-                        desc.linesize[0] = sl->linesize;
-                        desc.linesize[1] = sl->uvlinesize;
-                        desc.linesize[2] = sl->uvlinesize;
-                        desc.hdr         = &spu_hdr;
-                        desc.row_tab     = spu_row_tab;
-                        desc.rec_buf     = spu_rec_buf;
-                        desc.rec_bytes   = spu_rec_pos;
-                        desc.row_y0      = spu_band_y0;
-                        desc.row_y1      = (uint32_t)h->mb_height;
-                        rcb(h->ps3_recon_opaque, &desc);
-                        uint64_t dbt0 = do_prof ? h264_read_tb() : 0;
-                        for (y = 0; y < h->mb_height; y++) {
-                            sl->mb_y = y;
-                            loop_filter(h, sl, 0, h->mb_width);
-                            decode_finish_row(h, sl);
-                        }
-                        if (do_prof)
-                            ff_h264_ppc_prof.deblock_tb += h264_read_tb() - dbt0;
-                    }
-                } else if (sl->mb_x > lf_x_start) {
+                if (sl->mb_x > lf_x_start) {
                     uint64_t dbt0 = do_prof ? h264_read_tb() : 0;
                     loop_filter(h, sl, lf_x_start, sl->mb_x);
                     if (do_prof)

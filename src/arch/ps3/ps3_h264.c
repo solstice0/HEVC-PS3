@@ -50,12 +50,12 @@
 
 #include "ps3_h264_spu.h"
 
-extern void ff_ps3_h264_attach(AVCodecContext *avctx, void *recon_cb, void *rec_buf_cb, void *opaque);
+extern void ff_ps3_h264_attach_full(AVCodecContext *avctx, void *full_cb, void *opaque);
 
 #define H264_CELL_POOL_MAX_SLOTS 8
 #define H264_MB_ROUND_UP(x)      (((size_t)(x) + 0xFFFFFu) & ~(size_t)0xFFFFFu)
 #define H264_PITCH_ALIGN(x)      (((x) + 63) & ~63)
-#define H264_HI10_BUILD_MARKER   "H264-Hi10-SPURec-SIMD-clean (" __DATE__ " " __TIME__ ")"
+#define H264_HI10_BUILD_MARKER   "H264-Hi10-FullSPU-SIMD-p5 (" __DATE__ " " __TIME__ ")"
 
 extern volatile uint32_t glw_ps3_frame_hb;
 extern volatile uint32_t glw_ps3_phase;
@@ -135,6 +135,8 @@ typedef struct ps3_h264_dec {
   uint64_t             win_dec_max_us;
   uint64_t             win_pack_us;
   uint64_t             win_spu_rec_us;
+  uint64_t             win_cabac_ticks;
+  uint64_t             win_pix_ticks;
   uint32_t             win_rec_kb_sum;
   uint32_t             win_rec_kb_max;
   uint32_t             win_spu_frames;
@@ -412,6 +414,8 @@ static void h264_log_perf(ps3_h264_dec_t *hd, int force)
   uint32_t dec_max_ms = (uint32_t)(hd->win_dec_max_us / 1000ULL);
   uint32_t pack_ms = (uint32_t)((hd->win_pack_us / n) / 1000ULL);
   uint32_t spu_ms  = hd->win_spu_frames ? (uint32_t)((hd->win_spu_rec_us / hd->win_spu_frames) / 1000ULL) : 0u;
+  uint32_t c_ms    = hd->win_spu_frames ? (uint32_t)((hd->win_cabac_ticks / hd->win_spu_frames) / tb_per_ms) : 0u;
+  uint32_t p_ms    = hd->win_spu_frames ? (uint32_t)((hd->win_pix_ticks / hd->win_spu_frames) / tb_per_ms) : 0u;
   uint32_t rec_kb  = hd->win_spu_frames ? (hd->win_rec_kb_sum / hd->win_spu_frames) : 0u;
   uint32_t dlv_ms = (uint32_t)((hd->win_dlv_us / n) / 1000ULL);
   uint32_t slice_x10 = (uint32_t)((ff_h264_ppc_prof.slice_tb / n) / tb_per_x10);
@@ -434,22 +438,25 @@ static void h264_log_perf(ps3_h264_dec_t *hd, int force)
         hd->stat_cell_waits, hd->stat_cell_timeouts,
         sfree, hused);
   TRACE(TRACE_INFO, "PS3_H264",
-        "[STAGE] slice=%u.%u cabac=%u.%u emit=%u.%u spu_rec=%ums rec=%uKB(max %uKB) dbk=%u.%u other=%u.%u mbs=%u(i=%u)",
+        "[STAGE] slice=%u.%u spu_wall=%ums (cabac=%ums pix=%ums) rec=%uKB(max %uKB) ppu_c=%u.%u emit=%u.%u dbk=%u.%u mbs=%u",
         slice_x10 / 10u, slice_x10 % 10u,
+        spu_ms, c_ms, p_ms, rec_kb, hd->win_rec_kb_max,
         cabac_x10 / 10u, cabac_x10 % 10u,
         recon_x10 / 10u, recon_x10 % 10u,
-        spu_ms, rec_kb, hd->win_rec_kb_max,
         dbk_x10 / 10u, dbk_x10 % 10u,
-        (uint32_t)other_x10 / 10u, (uint32_t)other_x10 % 10u,
-        mbs_avg, imbs_avg);
+        mbs_avg);
+  (void)other_x10;
+  (void)imbs_avg;
 
-  hd->win_start_us   = now_us;
-  hd->win_start_tb   = now_tb;
-  hd->win_dec_us     = 0;
-  hd->win_dec_max_us = 0;
-  hd->win_pack_us    = 0;
-  hd->win_spu_rec_us = 0;
-  hd->win_rec_kb_sum = 0;
+  hd->win_start_us    = now_us;
+  hd->win_start_tb    = now_tb;
+  hd->win_dec_us      = 0;
+  hd->win_dec_max_us  = 0;
+  hd->win_pack_us     = 0;
+  hd->win_spu_rec_us  = 0;
+  hd->win_cabac_ticks = 0;
+  hd->win_pix_ticks   = 0;
+  hd->win_rec_kb_sum  = 0;
   hd->win_rec_kb_max = 0;
   hd->win_spu_frames = 0;
   hd->win_dlv_us     = 0;
@@ -691,31 +698,20 @@ static void ps3_h264_flush(media_codec_t *mc, video_decoder_t *vd)
   }
 }
 
-static uint8_t *ps3_h264_rec_buf_cb(void *opaque, uint32_t *out_cap,
-                                    h264_spu_row_entry_t **out_row_tab, uint32_t mb_h)
+static int ps3_h264_full_slice_cb(void *opaque, const ps3_h264_full_slice_desc_t *desc)
 {
   ps3_h264_dec_t *hd = (ps3_h264_dec_t *)opaque;
-  return ps3_h264_spu_get_rec_buf(hd->spu, out_cap, out_row_tab, mb_h);
-}
-
-static int ps3_h264_recon_cb(void *opaque, const ps3_h264_recon_desc_t *desc)
-{
-  ps3_h264_dec_t *hd = (ps3_h264_dec_t *)opaque;
-  static uint32_t s_band_logs = 0;
+  uint32_t ct = 0, pt = 0, wb = 0;
   int64_t t0 = arch_get_ts();
-  int rc = ps3_h264_spu_recon_frame(hd->spu, desc);
-  hd->win_spu_rec_us += (uint64_t)(arch_get_ts() - t0);
-  uint32_t kb = desc->rec_bytes >> 10;
+  int rc = ps3_h264_spu_decode_slice(hd->spu, desc, &ct, &pt, &wb);
+  hd->win_spu_rec_us  += (uint64_t)(arch_get_ts() - t0);
+  hd->win_cabac_ticks += ct;
+  hd->win_pix_ticks   += pt;
+  uint32_t kb = wb >> 10;
   hd->win_rec_kb_sum += kb;
   if (kb > hd->win_rec_kb_max)
     hd->win_rec_kb_max = kb;
-  if (desc->row_y0 == 0)
-    hd->win_spu_frames++;
-  if ((desc->row_y0 > 0 || (desc->row_y1 && desc->row_y1 < desc->mb_h)) && s_band_logs < 8u) {
-    TRACE(TRACE_INFO, "PS3_H264", "[BAND_FLUSH] rows=%u..%u/%u rec=%uKB rc=%d",
-          desc->row_y0, desc->row_y1, desc->mb_h, kb, rc);
-    s_band_logs++;
-  }
+  hd->win_spu_frames++;
   return rc;
 }
 
@@ -728,8 +724,9 @@ static void ps3_h264_close(media_codec_t *mc)
   h264_log_perf(hd, 1);
   h264_prof_reset(0);
 
-  if (mc->ctx != NULL)
-    ff_ps3_h264_attach(mc->ctx, NULL, NULL, NULL);
+  if (mc->ctx != NULL) {
+    ff_ps3_h264_attach_full(mc->ctx, NULL, NULL);
+  }
 
   if (hd->spu != NULL) {
     ps3_h264_spu_destroy(hd->spu);
@@ -901,7 +898,7 @@ static int ps3_h264_codec_create(media_codec_t *mc, const media_codec_params_t *
     return 1;
   }
 
-  ff_ps3_h264_attach(ctx, ps3_h264_recon_cb, ps3_h264_rec_buf_cb, hd);
+  ff_ps3_h264_attach_full(ctx, ps3_h264_full_slice_cb, hd);
 
   hd->win_start_us = arch_get_ts();
   hd->win_start_tb = h264_read_tb();

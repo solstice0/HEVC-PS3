@@ -26,6 +26,8 @@ enum {
   H264_SPU_CMD_STOP       = 0,
   H264_SPU_CMD_RECON_ROWS = 1, /* Wavefront MB-row recon (MC + Intra + I_PCM + IDCT) */
   H264_SPU_CMD_PACK_RSX   = 2, /* 10-bit BE -> 8-bit 2x2 Bayer dither pack to RSX */
+  H264_SPU_CMD_CABAC      = 3, /* 10-bit CABAC syntax parser streaming to ring */
+  H264_SPU_CMD_PIX_ROWS   = 4, /* Full Stage A + MC + Intra + IDCT + Deblock wavefront */
 };
 
 /* Macroblock record types */
@@ -149,7 +151,8 @@ typedef struct h264_spu_prof {
 
 static inline uint32_t h264_spu_answer(uint32_t seq, uint32_t status)
 {
-  return ((seq & 0xFFFFFFu) << 8) | (status & 0xFFu);
+  /* spu_thread_send_event delivers only the low 24 bits of data0 in ev.data_2 */
+  return ((seq & 0xFFFFu) << 8) | (status & 0xFFu);
 }
 
 #endif

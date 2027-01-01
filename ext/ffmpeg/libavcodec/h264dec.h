@@ -578,12 +578,11 @@ typedef struct H264Context {
     int noref_gray;
     int skip_gray;
 
-    void *ps3_recon_cb;
-    void *ps3_rec_buf_cb;
+    void *ps3_full_slice_cb;
     void *ps3_recon_opaque;
 } H264Context;
 
-void ff_ps3_h264_attach(AVCodecContext *avctx, void *recon_cb, void *rec_buf_cb, void *opaque);
+void ff_ps3_h264_attach_full(AVCodecContext *avctx, void *full_cb, void *opaque);
 
 extern const uint16_t ff_h264_mb_sizes[4];
 

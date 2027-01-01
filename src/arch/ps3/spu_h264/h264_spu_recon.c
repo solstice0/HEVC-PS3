@@ -2027,6 +2027,8 @@ void h264_spu_recon_rows(const h264_spu_job_t *j)
   }
 }
 
+#include "h264_spu_pix.h"
+
 #else /* Portable Host Reference Entry Point (used for bit-exact verification) */
 
 static void host_fetch_patch_u16(uint16_t *dst, int dst_s, const uint16_t *plane, int plane_s,

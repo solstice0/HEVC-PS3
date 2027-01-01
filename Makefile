@@ -707,10 +707,10 @@ $(BUILDDIR)/src/arch/ps3/ps3_hevc_spu_bin.o: src/arch/ps3/ps3_hevc_spu_bin.S $(B
 	@mkdir -p $(dir $@)
 	$(CC) -mcpu=cell -mminimal-toc -Wa,-I$(BUILDDIR) -c -o $@ $(C)/$<
 
-SPU_H264_SRCS := src/arch/ps3/spu_h264/main.c \
-	src/arch/ps3/spu_h264/h264_spu_recon.c \
-	src/arch/ps3/spu_h264/h264_spu_pack.c
 SPU_H264_HDRS := src/arch/ps3/spu_h264/h264_spu_job.h \
+	src/arch/ps3/spu_h264/h264_cabac_abi.h \
+	src/arch/ps3/spu_h264/cabac_tables.h \
+	src/arch/ps3/spu_h264/h264_spu_pix.h \
 	src/arch/ps3/spu_hevc/spu_dma.h
 SPU_H264_CFLAGS := -Wall -Wextra -Werror -std=gnu99 -I$(PS3DEV)/spu/include -I$(C)/src/arch/ps3/spu_h264
 
@@ -718,12 +718,25 @@ $(BUILDDIR)/spu_h264_recon.o: src/arch/ps3/spu_h264/h264_spu_recon.c $(SPU_H264_
 	@mkdir -p $(dir $@)
 	$(SPU_CC) -O2 $(SPU_H264_CFLAGS) -c $(C)/$< -o $@
 
-$(BUILDDIR)/spu_h264.elf: $(filter-out src/arch/ps3/spu_h264/h264_spu_recon.c,$(SPU_H264_SRCS)) $(BUILDDIR)/spu_h264_recon.o $(SPU_H264_HDRS) Makefile
+$(BUILDDIR)/spu_h264_cabac.o: src/arch/ps3/spu_h264/h264_spu_cabac.c $(SPU_H264_HDRS) Makefile
 	@mkdir -p $(dir $@)
-	$(SPU_CC) -O3 $(SPU_H264_CFLAGS) $(addprefix $(C)/,$(filter-out src/arch/ps3/spu_h264/h264_spu_recon.c,$(SPU_H264_SRCS))) $(BUILDDIR)/spu_h264_recon.o -L$(PS3DEV)/spu/lib -lsputhread -o $@.unstripped
+	$(SPU_CC) -O3 $(SPU_H264_CFLAGS) -c $(C)/$< -o $@
+
+$(BUILDDIR)/spu_h264.elf: src/arch/ps3/spu_h264/main.c src/arch/ps3/spu_h264/h264_spu_pack.c $(BUILDDIR)/spu_h264_recon.o $(SPU_H264_HDRS) Makefile
+	@mkdir -p $(dir $@)
+	$(SPU_CC) -O3 $(SPU_H264_CFLAGS) $(C)/src/arch/ps3/spu_h264/main.c $(C)/src/arch/ps3/spu_h264/h264_spu_pack.c $(BUILDDIR)/spu_h264_recon.o -L$(PS3DEV)/spu/lib -lsputhread -o $@.unstripped
+	$(SPU_STRIP) -s -o $@ $@.unstripped
+
+$(BUILDDIR)/spu_h264_cabac.elf: src/arch/ps3/spu_h264/h264_cabac_main.c $(BUILDDIR)/spu_h264_cabac.o $(SPU_H264_HDRS) Makefile
+	@mkdir -p $(dir $@)
+	$(SPU_CC) -O3 $(SPU_H264_CFLAGS) $(C)/src/arch/ps3/spu_h264/h264_cabac_main.c $(BUILDDIR)/spu_h264_cabac.o -L$(PS3DEV)/spu/lib -lsputhread -o $@.unstripped
 	$(SPU_STRIP) -s -o $@ $@.unstripped
 
 $(BUILDDIR)/src/arch/ps3/ps3_h264_spu_bin.o: src/arch/ps3/ps3_h264_spu_bin.S $(BUILDDIR)/spu_h264.elf Makefile
+	@mkdir -p $(dir $@)
+	$(CC) -mcpu=cell -mminimal-toc -Wa,-I$(BUILDDIR) -c -o $@ $(C)/$<
+
+$(BUILDDIR)/src/arch/ps3/ps3_h264_cabac_bin.o: src/arch/ps3/ps3_h264_cabac_bin.S $(BUILDDIR)/spu_h264_cabac.elf Makefile
 	@mkdir -p $(dir $@)
 	$(CC) -mcpu=cell -mminimal-toc -Wa,-I$(BUILDDIR) -c -o $@ $(C)/$<
 
@@ -858,6 +871,7 @@ SRCS += src/arch/ps3/ps3_main.c \
 	src/arch/ps3/ps3_h264_spu.c \
 	src/arch/ps3/ps3_h264.c \
 	src/arch/ps3/ps3_h264_spu_bin.S \
+	src/arch/ps3/ps3_h264_cabac_bin.S \
 	src/arch/ps3/ps3_hevc_spu_bin.S \
 	src/arch/ps3/ps3_audio.c \
 	src/arch/ps3/ps3_tlsf.c \
