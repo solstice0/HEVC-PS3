@@ -93,6 +93,48 @@ static void pack_plane_10to8(uint64_t src_ea, int32_t src_ls,
   }
 }
 
+static void pack_plane_copy8(uint64_t src_ea, int32_t src_ls,
+                             uint64_t dst_ea, int32_t dst_ls,
+                             int w, int y0, int y1)
+{
+  const uint32_t wb = (uint32_t)w;
+  if (wb <= 4096u && y0 < y1 &&
+      ((src_ea | (uint32_t)src_ls | dst_ea | (uint32_t)dst_ls | wb) & 15u) == 0u) {
+    uint32_t put_active = 0;
+    int first_n = (y1 - y0 >= 2) ? 2 : 1;
+    for (int k = 0; k < first_n; k++)
+      spu_dma_get_async(h264_spu_rec_buf[0] + (uint32_t)k * wb,
+                        src_ea + (int64_t)(y0 + k) * src_ls, wb, 1);
+
+    for (int y = y0, idx = 0; y < y1; y += 2, idx ^= 1) {
+      int n = (y1 - y >= 2) ? 2 : 1;
+      int nxt = idx ^ 1;
+      spu_dma_wait((uint32_t)(1 + idx));
+      if (y + 2 < y1) {
+        int nn = (y1 - (y + 2) >= 2) ? 2 : 1;
+        for (int k = 0; k < nn; k++)
+          spu_dma_get_async(h264_spu_rec_buf[nxt] + (uint32_t)k * wb,
+                            src_ea + (int64_t)(y + 2 + k) * src_ls, wb, (uint32_t)(1 + nxt));
+      }
+      if (put_active & (1u << (3 + idx))) {
+        spu_dma_wait((uint32_t)(3 + idx));
+        put_active &= ~(1u << (3 + idx));
+      }
+      for (int k = 0; k < n; k++)
+        spu_dma_put_async(h264_spu_rec_buf[idx] + (uint32_t)k * wb,
+                          dst_ea + (int64_t)(y + k) * dst_ls, wb, (uint32_t)(3 + idx));
+      put_active |= (1u << (3 + idx));
+    }
+    spu_dma_wait_mask(put_active);
+    return;
+  }
+
+  for (int y = y0; y < y1; y++) {
+    uint8_t *raw = spu_dma_get_unaligned(h264_spu_rec_buf[0], src_ea + (int64_t)y * src_ls, wb, SPU_DMA_TAG);
+    spu_dma_put_unaligned(pk_dst_buf[1], dst_ea + (int64_t)y * dst_ls, raw, wb, SPU_DMA_TAG);
+  }
+}
+
 void h264_spu_pack_rsx(const h264_spu_job_t *j)
 {
   int w = (int)j->width;
@@ -100,8 +142,16 @@ void h264_spu_pack_rsx(const h264_spu_job_t *j)
   int y1 = (int)j->row_end;
   if (y0 >= y1)
     return;
-  pack_plane_10to8(j->data_ea[0], j->linesize[0], j->dst_ea[0], j->dst_pitch[0], w, y0, y1);
   int cw = w >> 1, cy0 = y0 >> 1, cy1 = (y1 + 1) >> 1;
+  if (j->bit_depth == 8u) {
+    pack_plane_copy8(j->data_ea[0], j->linesize[0], j->dst_ea[0], j->dst_pitch[0], w, y0, y1);
+    if (cy0 < cy1) {
+      pack_plane_copy8(j->data_ea[1], j->linesize[1], j->dst_ea[1], j->dst_pitch[1], cw, cy0, cy1);
+      pack_plane_copy8(j->data_ea[2], j->linesize[2], j->dst_ea[2], j->dst_pitch[2], cw, cy0, cy1);
+    }
+    return;
+  }
+  pack_plane_10to8(j->data_ea[0], j->linesize[0], j->dst_ea[0], j->dst_pitch[0], w, y0, y1);
   if (cy0 < cy1) {
     pack_plane_10to8(j->data_ea[1], j->linesize[1], j->dst_ea[1], j->dst_pitch[1], cw, cy0, cy1);
     pack_plane_10to8(j->data_ea[2], j->linesize[2], j->dst_ea[2], j->dst_pitch[2], cw, cy0, cy1);

@@ -79,7 +79,7 @@ int  ps3_h264_spu_decode_slice(ps3_h264_spu_pool_t *pool,
                                uint32_t *out_ring_bytes);
 
 void ps3_h264_spu_pack_rsx(ps3_h264_spu_pool_t *pool,
-                           uint32_t width, uint32_t height,
+                           uint32_t width, uint32_t height, uint32_t bit_depth,
                            uint8_t *const src_data[3], const int32_t src_linesize[3],
                            uint8_t *const dst_data[3], const int32_t dst_pitch[3]);
 

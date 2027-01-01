@@ -42,6 +42,14 @@
 #define H264_MAX_MB_H     128
 #define H264_OUT_BATCH    4
 
+static int32_t g_bd_shift = 2;     /* bit_depth - 8: 0 for 8-bit, 2 for 10-bit */
+static int32_t g_max_px   = 1023;  /* 255 for 8-bit, 1023 for 10-bit */
+static int32_t g_mid_px   = 512;   /* 128 for 8-bit, 512 for 10-bit */
+#ifdef __SPU__
+static vec_int4   g_vmax_i4;
+static vec_short8 g_vmax_s8;
+#endif
+
 static inline int32_t h264_clamp(int32_t v, int32_t lo, int32_t hi)
 {
   return v < lo ? lo : (v > hi ? hi : v);
@@ -50,21 +58,11 @@ static inline int32_t h264_clamp(int32_t v, int32_t lo, int32_t hi)
 static inline uint16_t h264_clip10(int32_t v)
 {
   if (v < 0) return 0;
-  if (v > 1023) return 1023;
-  return (uint16_t)v;
-}
-
-static inline uint16_t h264_clip_bd(int32_t v, int32_t max_px)
-{
-  if (v < 0) return 0;
-  if (v > max_px) return (uint16_t)max_px;
+  if (v > g_max_px) return (uint16_t)g_max_px;
   return (uint16_t)v;
 }
 
 #ifdef __SPU__
-
-static h264_spu_recon_hdr_t ls_hdr __attribute__((aligned(128)));
-static h264_spu_row_entry_t ls_row_tab[H264_MAX_MB_H] __attribute__((aligned(128)));
 
 /* Shared scratch arenas (pack aliases rec_buf to keep total LS tiny) */
 uint8_t h264_spu_rec_buf[2][H264_REC_CHUNK] __attribute__((aligned(128)));
@@ -99,10 +97,8 @@ static uint32_t ls_prog_rd[32] __attribute__((aligned(128)));
 static uint16_t ls_left_y[16] __attribute__((aligned(16)));
 static uint16_t ls_left_cb[8] __attribute__((aligned(16)));
 static uint16_t ls_left_cr[8] __attribute__((aligned(16)));
-static uint16_t ls_top_scr[3][64] __attribute__((aligned(16)));
 
 static int16_t  ls_hv_tmp[21][16] __attribute__((aligned(16)));
-static int32_t  ls_coeff_buf[64] __attribute__((aligned(16)));
 
 /* ---------- SPU DMA Helpers ---------- */
 
@@ -121,6 +117,14 @@ typedef struct ref_patch {
   const uint16_t *src;
   int             stride;
   int             tag; /* >=0 if async mfc_getl is in flight, -1 if ready */
+  const uint8_t  *dma8;
+  uint16_t       *dst16;
+  int             rw;
+  int             rh;
+  int             row_bytes;
+  int             skip_px;
+  int             pad_l;
+  int             pad_t;
 } ref_patch_t;
 
 /* Start fetching a uint16_t patch; fast path streams directly into dma_buf without wait or copy */
@@ -133,6 +137,7 @@ static void start_fetch_patch_u16(ref_patch_t *rp,
 {
   const int rx1 = rx0 + rw - 1;
   const int ry1 = ry0 + rh - 1;
+  rp->dma8 = NULL;
 
   if (rx0 >= 0 && ry0 >= 0 && rx1 < pw && ry1 < ph) {
     int byte_x0 = rx0 * 2;
@@ -187,109 +192,97 @@ static void start_fetch_patch_u16(ref_patch_t *rp,
   rp->tag    = -1;
 }
 
-/* Streaming record reader over main memory row slice */
-typedef struct rec_reader {
-  uint64_t base_ea;
-  uint32_t total;
-  uint32_t loaded_off[2];
-  uint32_t loaded_len[2];
-  uint32_t cur_slot;
-  uint32_t cur_pos;
-  uint8_t  inflight[2];
-} rec_reader_t;
-
-static void rr_start_load(rec_reader_t *rr, uint32_t slot, uint32_t off)
+static void start_fetch_patch_u8(ref_patch_t *rp,
+                                 uint8_t *dma_buf, uint32_t dma_cap,
+                                 uint16_t *unpack_buf, int buf_stride,
+                                 mfc_list_element_t *lst, uint32_t tag,
+                                 uint64_t plane_ea, int32_t plane_ls,
+                                 int pw, int ph, int rx0, int ry0, int rw, int rh,
+                                 int pad_l, int pad_t)
 {
-  if (off >= rr->total) {
-    rr->inflight[slot] = 0;
-    rr->loaded_len[slot] = 0;
-    return;
-  }
-  uint32_t al_off = off & ~15u;
-  uint32_t rem = rr->total - al_off;
-  if (rem > H264_REC_CHUNK) rem = H264_REC_CHUNK;
-  uint32_t sz = (rem + 15u) & ~15u;
-  if (sz > H264_REC_CHUNK) sz = H264_REC_CHUNK;
-  uint64_t ea = rr->base_ea + al_off;
-  mfc_get(h264_spu_rec_buf[slot], ea, sz, slot ? TAG_REC1 : TAG_REC0, 0, 0);
-  rr->loaded_off[slot] = al_off;
-  rr->loaded_len[slot] = rem;
-  rr->inflight[slot]   = 1;
-}
+  const int rx1 = rx0 + rw - 1;
+  const int ry1 = ry0 + rh - 1;
+  rp->dma8 = NULL;
 
-static void rr_init(rec_reader_t *rr, uint64_t row_ea, uint32_t row_bytes)
-{
-  uint32_t al_base = (uint32_t)(row_ea & 15u);
-  rr->base_ea  = row_ea - al_base;
-  rr->total    = al_base + row_bytes;
-  rr->cur_slot = 0;
-  rr->cur_pos  = al_base;
-  rr->inflight[0] = rr->inflight[1] = 0;
-  rr->loaded_off[0] = rr->loaded_off[1] = 0;
-  rr->loaded_len[0] = rr->loaded_len[1] = 0;
-  rr_start_load(rr, 0, 0);
-  if (rr->total > H264_REC_CHUNK)
-    rr_start_load(rr, 1, H264_REC_CHUNK);
-}
+  if (rx0 >= 0 && ry0 >= 0 && rx1 < pw && ry1 < ph) {
+    int al_x0 = rx0 & ~15;
+    int al_x1 = (rx1 + 1 + 15) & ~15;
+    uint32_t row_bytes = (uint32_t)(al_x1 - al_x0);
+    uint64_t row_ea0 = plane_ea + (int64_t)ry0 * plane_ls + (uint32_t)al_x0;
 
-static void rr_read(rec_reader_t *rr, void *dst, uint32_t n)
-{
-  uint8_t *out = (uint8_t *)dst;
-  while (n > 0) {
-    uint32_t s = rr->cur_slot;
-    uint32_t end = rr->loaded_off[s] + rr->loaded_len[s];
-    if (rr->cur_pos >= end) {
-      uint32_t next_s = s ^ 1u;
-      if (!rr->inflight[next_s] && rr->loaded_off[next_s] + rr->loaded_len[next_s] <= rr->cur_pos) {
-        rr_start_load(rr, next_s, rr->cur_pos);
+    if (((row_ea0 & 15u) == 0u) && ((plane_ls & 15) == 0) &&
+        row_bytes * (uint32_t)rh <= dma_cap) {
+      for (int y = 0; y < rh; y++) {
+        lst[y].notify = 0;
+        lst[y].size   = row_bytes;
+        lst[y].eal    = (uint32_t)(row_ea0 + (int64_t)y * plane_ls);
       }
-      rr->cur_slot = next_s;
-      s = next_s;
-    }
-    if (rr->inflight[s]) {
-      spu_dma_wait(s ? TAG_REC1 : TAG_REC0);
-      rr->inflight[s] = 0;
-      uint32_t prefetch_off = rr->loaded_off[s] + H264_REC_CHUNK;
-      if (prefetch_off < rr->total && !rr->inflight[s ^ 1u])
-        rr_start_load(rr, s ^ 1u, prefetch_off);
-    }
-    uint32_t rel = rr->cur_pos - rr->loaded_off[s];
-    uint32_t avail = rr->loaded_len[s] - rel;
-    uint32_t take = (n < avail) ? n : avail;
-    memcpy(out, h264_spu_rec_buf[s] + rel, take);
-    out += take;
-    rr->cur_pos += take;
-    n -= take;
-  }
-}
-
-static void rr_finish(rec_reader_t *rr)
-{
-  if (rr->inflight[0]) spu_dma_wait(TAG_REC0);
-  if (rr->inflight[1]) spu_dma_wait(TAG_REC1);
-}
-
-static void wait_row_prog(uint64_t row_prog_ea, int prev_row, uint32_t need, uint32_t mb_w)
-{
-  uint64_t ea = row_prog_ea + (uint64_t)prev_row * 128u;
-  uint32_t b = (need + 3u) >> 2;
-  uint32_t even_k = (b - 1u) & ~1u;
-  uint32_t even_req = (even_k + 1u) * 4u;
-  if (even_req > mb_w) even_req = mb_w;
-  uint32_t odd_req = 0u;
-  if (b >= 2u) {
-    uint32_t odd_k = ((b - 2u) & ~1u) + 1u;
-    odd_req = (odd_k + 1u) * 4u;
-    if (odd_req > mb_w) odd_req = mb_w;
-  }
-  for (;;) {
-    spu_dma_get_sync(ls_prog_rd, ea, 32, TAG_PROG);
-    if (ls_prog_rd[0] >= even_req && ls_prog_rd[4] >= odd_req)
+      mfc_getl(dma_buf, row_ea0, lst, (uint32_t)rh * sizeof(mfc_list_element_t), tag, 0, 0);
+      rp->dma8      = dma_buf;
+      rp->dst16     = unpack_buf;
+      rp->src       = unpack_buf + pad_t * buf_stride + pad_l;
+      rp->stride    = buf_stride;
+      rp->rw        = rw;
+      rp->rh        = rh;
+      rp->row_bytes = (int)row_bytes;
+      rp->skip_px   = rx0 - al_x0;
+      rp->pad_l     = pad_l;
+      rp->pad_t     = pad_t;
+      rp->tag       = (int)tag;
       return;
-    uint32_t s = (uint32_t)spu_readch(SPU_RdDec);
-    while ((s - (uint32_t)spu_readch(SPU_RdDec)) < 80u)
-      ;
+    }
   }
+
+  spu_dma_wait(tag);
+  int cx0 = h264_clamp(rx0, 0, pw - 1);
+  int cx1 = h264_clamp(rx1, 0, pw - 1);
+  int al_x0 = cx0 & ~15;
+
+  for (int y = 0; y < rh; y++) {
+    int cy = h264_clamp(ry0 + y, 0, ph - 1);
+    if (y > 0 && cy == h264_clamp(ry0 + y - 1, 0, ph - 1)) {
+      memcpy(unpack_buf + y * buf_stride, unpack_buf + (y - 1) * buf_stride, (size_t)rw * 2u);
+      continue;
+    }
+    uint64_t ea = plane_ea + (int64_t)cy * plane_ls + (uint32_t)al_x0;
+    uint8_t *raw = spu_dma_get_unaligned(dma_buf, ea, (uint32_t)(cx1 + 1 - al_x0), tag);
+    const uint8_t *sp = raw + (cx0 - al_x0);
+    uint16_t *dp = unpack_buf + y * buf_stride;
+    for (int x = 0; x < rw; x++) {
+      int cx = h264_clamp(rx0 + x, 0, pw - 1) - cx0;
+      dp[x] = (uint16_t)sp[cx];
+    }
+  }
+  rp->src    = unpack_buf + pad_t * buf_stride + pad_l;
+  rp->stride = buf_stride;
+  rp->tag    = -1;
+}
+
+static inline void pix_finish_patch_u8(ref_patch_t *rp)
+{
+  if (!rp->dma8)
+    return;
+  const vec_uchar16 iota = { 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 };
+  const vec_uchar16 u_lo = { 0x80,0, 0x80,1, 0x80,2, 0x80,3, 0x80,4, 0x80,5, 0x80,6, 0x80,7 };
+  const vec_uchar16 u_hi = { 0x80,8, 0x80,9, 0x80,10,0x80,11,0x80,12,0x80,13,0x80,14,0x80,15 };
+  const vec_uchar16 pat  = (vec_uchar16)spu_add((vec_ushort8)iota, spu_splats((uint16_t)((uint32_t)rp->skip_px * 0x0101u)));
+  const int stride = rp->stride;
+  const int rw     = rp->rw;
+  const int rh     = rp->rh;
+  const int rb     = rp->row_bytes;
+  for (int y = 0; y < rh; y++) {
+    const vec_uchar16 *sv = (const vec_uchar16 *)(rp->dma8 + y * rb);
+    vec_ushort8 *dv = (vec_ushort8 *)(rp->dst16 + y * stride);
+    vec_uchar16 v0 = spu_shuffle(sv[0], (rb > 16) ? sv[1] : sv[0], pat);
+    dv[0] = (vec_ushort8)spu_shuffle(v0, v0, u_lo);
+    if (rw > 8)
+      dv[1] = (vec_ushort8)spu_shuffle(v0, v0, u_hi);
+    if (rw > 16) {
+      vec_uchar16 v1 = spu_shuffle(sv[1], (rb > 32) ? sv[2] : sv[1], pat);
+      dv[2] = (vec_ushort8)spu_shuffle(v1, v1, u_lo);
+    }
+  }
+  rp->dma8 = NULL;
 }
 
 static void publish_row_prog(uint64_t row_prog_ea, int row, uint32_t val, int buf_idx, uint32_t put_tag)
@@ -301,65 +294,6 @@ static void publish_row_prog(uint64_t row_prog_ea, int row, uint32_t val, int bu
   ls_prog_line[buf_idx][3] = 0;
   /* Fenced put ensures prior pixel PUTs on put_tag land before this slot's progress advances */
   mfc_putf(ls_prog_line[buf_idx], ea, 16, put_tag, 0, 0);
-}
-
-static void flush_out_batch(const h264_spu_job_t *j, int mb_y, int x_start, int count,
-                            int buf_idx, int *put_inflight)
-{
-  if (count <= 0)
-    return;
-  uint32_t tag = buf_idx ? TAG_PUT1 : TAG_PUT0;
-  if (*put_inflight)
-    spu_dma_wait(tag);
-
-  uint64_t y_ea0  = j->data_ea[0] + (int64_t)(mb_y * 16) * j->linesize[0] + (uint32_t)(x_start * 32);
-  uint64_t cb_ea0 = j->data_ea[1] + (int64_t)(mb_y * 8)  * j->linesize[1] + (uint32_t)(x_start * 16);
-  uint64_t cr_ea0 = j->data_ea[2] + (int64_t)(mb_y * 8)  * j->linesize[2] + (uint32_t)(x_start * 16);
-
-  for (int m = 0; m < count; m++) {
-    mfc_list_element_t *ly = &ls_put_lst[buf_idx][m][0];
-    mfc_list_element_t *lc = &ls_put_lst[buf_idx][m][16];
-    mfc_list_element_t *lr = &ls_put_lst[buf_idx][m][24];
-    for (int r = 0; r < 16; r++) {
-      ly[r].notify = 0;
-      ly[r].size   = 32u;
-      ly[r].eal    = (uint32_t)(y_ea0 + (uint32_t)m * 32u + (int64_t)r * j->linesize[0]);
-    }
-    mfc_putl(ls_out[buf_idx][m].y, y_ea0 + (uint32_t)m * 32u,
-             ly, 16u * sizeof(mfc_list_element_t), tag, 0, 0);
-
-    for (int r = 0; r < 8; r++) {
-      lc[r].notify = 0;
-      lc[r].size   = 16u;
-      lc[r].eal    = (uint32_t)(cb_ea0 + (uint32_t)m * 16u + (int64_t)r * j->linesize[1]);
-    }
-    mfc_putl(ls_out[buf_idx][m].cb, cb_ea0 + (uint32_t)m * 16u,
-             lc, 8u * sizeof(mfc_list_element_t), tag, 0, 0);
-
-    for (int r = 0; r < 8; r++) {
-      lr[r].notify = 0;
-      lr[r].size   = 16u;
-      lr[r].eal    = (uint32_t)(cr_ea0 + (uint32_t)m * 16u + (int64_t)r * j->linesize[2]);
-    }
-    mfc_putl(ls_out[buf_idx][m].cr, cr_ea0 + (uint32_t)m * 16u,
-             lr, 8u * sizeof(mfc_list_element_t), tag, 0, 0);
-  }
-  publish_row_prog(j->row_prog_ea, mb_y, (uint32_t)(x_start + count), buf_idx, tag);
-  *put_inflight = 1;
-}
-
-#else /* Host C test mode */
-
-typedef struct rec_reader {
-  const uint8_t *ptr;
-  uint32_t pos;
-  uint32_t total;
-} rec_reader_t;
-
-static void rr_read(rec_reader_t *rr, void *dst, uint32_t n)
-{
-  memcpy(dst, rr->ptr + rr->pos, n);
-  rr->pos += n;
 }
 
 #endif /* __SPU__ */
@@ -408,7 +342,7 @@ static inline vec_ushort8 pack_eo_u16(vec_int4 ve, vec_int4 vo)
 static inline vec_int4 clamp10_i4(vec_int4 v)
 {
   const vec_int4 vlo = spu_splats(0);
-  const vec_int4 vhi = spu_splats(1023);
+  const vec_int4 vhi = g_vmax_i4;
   v = spu_sel(v, vhi, spu_cmpgt(v, vhi));
   return spu_sel(v, vlo, spu_cmpgt(vlo, v));
 }
@@ -416,7 +350,7 @@ static inline vec_int4 clamp10_i4(vec_int4 v)
 static inline vec_short8 clamp10_s8(vec_short8 v)
 {
   const vec_short8 vlo = spu_splats((int16_t)0);
-  const vec_short8 vhi = spu_splats((int16_t)1023);
+  const vec_short8 vhi = g_vmax_s8;
   v = spu_sel(v, vhi, spu_cmpgt(v, vhi));
   return spu_sel(v, vlo, spu_cmpgt(vlo, v));
 }
@@ -854,7 +788,7 @@ static void mc_chroma_epel(uint16_t *dst, int dst_s, const uint16_t *src, int sr
 static void apply_weight1(uint16_t *dst, int dst_s, int w, int h,
                           int log2_denom, int weight, int offset)
 {
-  int32_t off = (int32_t)((uint32_t)offset << (log2_denom + 2));
+  int32_t off = (int32_t)((uint32_t)offset << (log2_denom + g_bd_shift));
   if (log2_denom)
     off += 1 << (log2_denom - 1);
 #ifdef __SPU__
@@ -888,7 +822,7 @@ static void apply_weight1(uint16_t *dst, int dst_s, int w, int h,
 static void apply_biweight(uint16_t *dst, int dst_s, const uint16_t *src, int src_s,
                            int w, int h, int log2_denom, int wd, int ws, int offset)
 {
-  int32_t off = (int32_t)(((uint32_t)(((uint32_t)offset << 2) + 1u) | 1u) << log2_denom);
+  int32_t off = (int32_t)(((uint32_t)(((uint32_t)offset << g_bd_shift) + 1u) | 1u) << log2_denom);
   int sh = log2_denom + 1;
 #ifdef __SPU__
   if ((w & 3) == 0 && w >= 4) {
@@ -990,28 +924,6 @@ static void h264_idct4_add(uint16_t *dst, int dst_s, const int32_t *in_blk)
     dst[i + 1*dst_s] = h264_clip10(dst[i + 1*dst_s] + ((int32_t)(z1 + z2) >> 6));
     dst[i + 2*dst_s] = h264_clip10(dst[i + 2*dst_s] + ((int32_t)(z1 - z2) >> 6));
     dst[i + 3*dst_s] = h264_clip10(dst[i + 3*dst_s] + ((int32_t)(z0 - z3) >> 6));
-  }
-#endif
-}
-
-static void h264_idct4_dc_add(uint16_t *dst, int dst_s, int32_t dc_raw)
-{
-  int32_t dc = (dc_raw + 32) >> 6;
-#ifdef __SPU__
-  const vec_int4 vdc = spu_splats(dc);
-  const vec_uchar16 u4 = { 0x80,0x80,0,1, 0x80,0x80,2,3, 0x80,0x80,4,5, 0x80,0x80,6,7 };
-  for (int y = 0; y < 4; y++) {
-    uint16_t *d = dst + y * dst_s;
-    vec_int4 dv = (vec_int4)spu_shuffle((vec_uchar16)load_u16x4(d), (vec_uchar16)vdc, u4);
-    store_u16x4(d, pack_i32x4_u16(clamp10_i4(spu_add(dv, vdc))));
-  }
-#else
-  for (int y = 0; y < 4; y++) {
-    uint16_t *d = dst + y * dst_s;
-    d[0] = h264_clip10(d[0] + dc);
-    d[1] = h264_clip10(d[1] + dc);
-    d[2] = h264_clip10(d[2] + dc);
-    d[3] = h264_clip10(d[3] + dc);
   }
 #endif
 }
@@ -1155,29 +1067,7 @@ static void h264_idct8_add(uint16_t *dst, int dst_s, const int32_t *in_blk)
 #endif
 }
 
-static void h264_idct8_dc_add(uint16_t *dst, int dst_s, int32_t dc_raw)
-{
-  int32_t dc = (dc_raw + 32) >> 6;
-#ifdef __SPU__
-  const vec_int4 vdc = spu_splats(dc);
-  const vec_uint4 vmask = spu_splats(0xFFFFu);
-  for (int y = 0; y < 8; y++) {
-    vec_ushort8 *dp = (vec_ushort8 *)(dst + y * dst_s);
-    vec_ushort8 d = *dp;
-    vec_int4 ve = clamp10_i4(spu_add((vec_int4)spu_rlmask((vec_uint4)d, -16), vdc));
-    vec_int4 vo = clamp10_i4(spu_add((vec_int4)spu_and((vec_uint4)d, vmask), vdc));
-    *dp = pack_eo_u16(ve, vo);
-  }
-#else
-  for (int y = 0; y < 8; y++) {
-    uint16_t *d = dst + y * dst_s;
-    for (int x = 0; x < 8; x++)
-      d[x] = h264_clip10(d[x] + dc);
-  }
-#endif
-}
-
-/* ---------- H.264 10-bit Intra Prediction (bit-exact FFmpeg h264pred_template.c) ---------- */
+/* ---------- H.264 Intra Prediction (bit-exact FFmpeg h264pred_template.c) ---------- */
 
 #define P_SRC(x, y) src[(x) + (y) * stride]
 
@@ -1216,7 +1106,7 @@ static void h264_pred4x4(uint16_t *src, int stride, int mode, int tr_avail)
     }
     case 11: /* DC_128 */
       for (int y = 0; y < 4; y++)
-        for (int x = 0; x < 4; x++) P_SRC(x, y) = 512;
+        for (int x = 0; x < 4; x++) P_SRC(x, y) = (uint16_t)g_mid_px;
       break;
     case 3: { /* DIAG_DOWN_LEFT */
       int t0=P_SRC(0,-1), t1=P_SRC(1,-1), t2=P_SRC(2,-1), t3=P_SRC(3,-1);
@@ -1359,7 +1249,7 @@ static void h264_pred8x8l(uint16_t *src, int stride, int mode, int has_tl, int h
     }
     case 11:
       for (int y = 0; y < 8; y++)
-        for (int x = 0; x < 8; x++) P_SRC(x, y) = 512;
+        for (int x = 0; x < 8; x++) P_SRC(x, y) = (uint16_t)g_mid_px;
       break;
     case 3: /* DIAG_DOWN_LEFT */
       for (int y = 0; y < 8; y++)
@@ -1494,7 +1384,7 @@ static void h264_pred16x16(uint16_t *src, int stride, int mode)
     }
     case 6: /* DC_128 */
       for (int y = 0; y < 16; y++)
-        for (int x = 0; x < 16; x++) P_SRC(x, y) = 512;
+        for (int x = 0; x < 16; x++) P_SRC(x, y) = (uint16_t)g_mid_px;
       break;
     case 3: { /* PLANE */
       int H = 0, V = 0;
@@ -1602,7 +1492,7 @@ static void h264_pred8x8_chroma(uint16_t *src, int stride, int mode)
     }
     case 6: /* DC_128 */
       for (int y = 0; y < 8; y++)
-        for (int x = 0; x < 8; x++) P_SRC(x, y) = 512;
+        for (int x = 0; x < 8; x++) P_SRC(x, y) = (uint16_t)g_mid_px;
       break;
     case 7: /* MAD_COW_DC_L0T */
       h264_pred8x8_chroma(src, stride, 5);
@@ -1634,619 +1524,6 @@ static inline void blk_xy4(int i, int *bx, int *by)
   *by = (((i & 2) >> 1) | ((i & 8) >> 2)) * 4;
 }
 
-/* ---------- Core Macroblock Reconstruction (Shared SPU + Host) ---------- */
-
-static void read_blk_coeffs(rec_reader_t *rr, h264_rec_blk_t *bh, int32_t *out_c)
-{
-  if (bh->flags & H264_BLK_DC_ONLY) {
-    rr_read(rr, &out_c[0], 4);
-  } else if (bh->flags & H264_BLK_I32) {
-    rr_read(rr, out_c, (uint32_t)bh->n_elems * 4u);
-  } else {
-    int16_t tmp[64];
-    rr_read(rr, tmp, (uint32_t)bh->n_elems * 2u);
-    for (int k = 0; k < bh->n_elems; k++)
-      out_c[k] = tmp[k];
-  }
-}
-
-static void apply_blk_idct(uint16_t *mb_y, int sy, uint16_t *mb_cb, uint16_t *mb_cr, int sc,
-                           const h264_rec_blk_t *bh, const int32_t *coeffs)
-{
-  int bi = bh->blk_idx;
-  uint16_t *dst;
-  int stride;
-  if (bi < 16) {
-    int bx, by;
-    blk_xy4(bi, &bx, &by);
-    dst = mb_y + by * sy + bx;
-    stride = sy;
-  } else if (bi < 20) {
-    int j = bi - 16;
-    dst = mb_cb + ((j >> 1) * 4) * sc + ((j & 1) * 4);
-    stride = sc;
-  } else {
-    int j = bi - 20;
-    dst = mb_cr + ((j >> 1) * 4) * sc + ((j & 1) * 4);
-    stride = sc;
-  }
-
-  if (bh->flags & H264_BLK_8X8) {
-    if (bh->flags & H264_BLK_DC_ONLY)
-      h264_idct8_dc_add(dst, stride, coeffs[0]);
-    else
-      h264_idct8_add(dst, stride, coeffs);
-  } else {
-    if (bh->flags & H264_BLK_DC_ONLY)
-      h264_idct4_dc_add(dst, stride, coeffs[0]);
-    else
-      h264_idct4_add(dst, stride, coeffs);
-  }
-}
-
 #ifdef __SPU__
-
-static void load_intra_borders(const h264_spu_job_t *j, int mb_x, int mb_y)
-{
-  const int pw = (int)j->width;
-  const int cw = pw >> 1;
-
-  if (mb_x > 0) {
-    for (int y = 0; y < 16; y++) ls_y[1 + y][H264_LS_ORIG_X - 1] = ls_left_y[y];
-    for (int y = 0; y < 8; y++) {
-      ls_cb[1 + y][H264_LS_ORIG_X - 1] = ls_left_cb[y];
-      ls_cr[1 + y][H264_LS_ORIG_X - 1] = ls_left_cr[y];
-    }
-  }
-  if (mb_y > 0) {
-    if (mb_y > (int)j->band_y0) {
-      uint32_t need = (uint32_t)((mb_x + 2 < (int)j->mb_w) ? (mb_x + 2) : (int)j->mb_w);
-      wait_row_prog(j->row_prog_ea, mb_y - 1, need, j->mb_w);
-    }
-
-    int x0 = (mb_x > 0) ? (mb_x * 16 - 1) : 0;
-    int x1 = (mb_x * 16 + 32 < pw) ? (mb_x * 16 + 31) : (pw - 1);
-    int byte_x0 = x0 * 2, byte_x1 = (x1 + 1) * 2;
-    int al_x0 = byte_x0 & ~15;
-    uint64_t ea_y = j->data_ea[0] + (int64_t)(mb_y * 16 - 1) * j->linesize[0] + (uint32_t)al_x0;
-    uint8_t *raw_y = spu_dma_get_unaligned_async((uint8_t *)ls_top_scr[0], ea_y,
-                                                 (uint32_t)(byte_x1 - al_x0), TAG_TOP);
-
-    int cx0 = (mb_x > 0) ? (mb_x * 8 - 1) : 0;
-    int cx1 = (mb_x * 8 + 8 < cw) ? (mb_x * 8 + 7) : (cw - 1);
-    int cbx0 = cx0 * 2, cbx1 = (cx1 + 1) * 2;
-    int cal0 = cbx0 & ~15;
-    uint64_t ea_cb = j->data_ea[1] + (int64_t)(mb_y * 8 - 1) * j->linesize[1] + (uint32_t)cal0;
-    uint8_t *raw_cb = spu_dma_get_unaligned_async((uint8_t *)ls_top_scr[1], ea_cb,
-                                                  (uint32_t)(cbx1 - cal0), TAG_TOP);
-    uint64_t ea_cr = j->data_ea[2] + (int64_t)(mb_y * 8 - 1) * j->linesize[2] + (uint32_t)cal0;
-    uint8_t *raw_cr = spu_dma_get_unaligned_async((uint8_t *)ls_top_scr[2], ea_cr,
-                                                  (uint32_t)(cbx1 - cal0), TAG_TOP);
-    spu_dma_wait(TAG_TOP);
-
-    int dst_off = (mb_x > 0) ? (H264_LS_ORIG_X - 1) : H264_LS_ORIG_X;
-    int cnt = x1 - x0 + 1;
-    memcpy(&ls_y[0][dst_off], raw_y + (byte_x0 - al_x0), (size_t)cnt * 2u);
-
-    int cdst = (mb_x > 0) ? (H264_LS_ORIG_X - 1) : H264_LS_ORIG_X;
-    int ccnt = cx1 - cx0 + 1;
-    memcpy(&ls_cb[0][cdst], raw_cb + (cbx0 - cal0), (size_t)ccnt * 2u);
-    memcpy(&ls_cr[0][cdst], raw_cr + (cbx0 - cal0), (size_t)ccnt * 2u);
-  }
-}
-
-void h264_spu_recon_rows(const h264_spu_job_t *j)
-{
-  const int mb_w = (int)j->mb_w;
-  const int mb_h = (int)j->mb_h;
-  const int pw   = (int)j->width;
-  const int ph   = (int)j->height;
-  const int cw   = pw >> 1;
-  const int ch   = ph >> 1;
-
-  const int band_y1 = j->row_end ? (int)j->row_end : mb_h;
-  spu_dma_get_sync(&ls_hdr, j->hdr_ea, sizeof(ls_hdr), TAG_TOP);
-  uint32_t rt_sz = ((uint32_t)mb_h * sizeof(h264_spu_row_entry_t) + 15u) & ~15u;
-  spu_dma_get_sync(ls_row_tab, j->row_tab_ea, rt_sz, TAG_TOP);
-
-  for (int mb_y = (int)j->row_start; mb_y < band_y1; mb_y += (int)j->row_step) {
-    rec_reader_t rr;
-    rr_init(&rr, j->rec_ea + ls_row_tab[mb_y].off, ls_row_tab[mb_y].bytes);
-
-    int out_buf = 0;
-    int batch_x0 = 0;
-    int batch_n = 0;
-    int put_inflight[2] = { 0, 0 };
-
-    for (int mb_x = 0; mb_x < mb_w; mb_x++) {
-      h264_rec_mb_t mh;
-      rr_read(&rr, &mh, sizeof(mh));
-
-      uint16_t *mb_y_dst  = &ls_y[1][H264_LS_ORIG_X];
-      uint16_t *mb_cb_dst = &ls_cb[1][H264_LS_ORIG_X];
-      uint16_t *mb_cr_dst = &ls_cr[1][H264_LS_ORIG_X];
-
-      if (mh.mb_type == H264_MB_INTRA_PCM) {
-        for (int r = 0; r < 16; r++) rr_read(&rr, mb_y_dst + r * H264_LS_STRIDE_Y, 16 * 2);
-        for (int r = 0; r < 8; r++)  rr_read(&rr, mb_cb_dst + r * H264_LS_STRIDE_C, 8 * 2);
-        for (int r = 0; r < 8; r++)  rr_read(&rr, mb_cr_dst + r * H264_LS_STRIDE_C, 8 * 2);
-      } else if (mh.mb_type == H264_MB_INTER) {
-        for (int p = 0; p < mh.n_parts; p++) {
-          h264_rec_part_t pt;
-          rr_read(&rr, &pt, sizeof(pt));
-
-          int x0 = pt.x0, y0 = pt.y0, w = pt.w, h = pt.h;
-          int cx0 = x0 >> 1, cy0 = y0 >> 1, cw_p = w >> 1, ch_p = h >> 1;
-          int has_l0 = (pt.flags & H264_PART_L0) != 0;
-          int has_l1 = (pt.flags & H264_PART_L1) != 0;
-          int wt     = (pt.flags & H264_PART_WEIGHTED) != 0;
-
-          uint16_t *dy  = mb_y_dst  + y0 * H264_LS_STRIDE_Y + x0;
-          uint16_t *dcb = mb_cb_dst + cy0 * H264_LS_STRIDE_C + cx0;
-          uint16_t *dcr = mb_cr_dst + cy0 * H264_LS_STRIDE_C + cx0;
-
-          ref_patch_t py0, pcb0, pcr0, py1, pcb1, pcr1;
-          int smx0 = 0, smy0 = 0, cfx0 = 0, cfy0 = 0;
-          int smx1 = 0, smy1 = 0, cfx1 = 0, cfy1 = 0;
-
-          /* Issue all reference DMAs for L0 (and L1 if bi-pred) up front so MFC overlaps them */
-          if (has_l0) {
-            int mx = mb_x * 64 + x0 * 4 + pt.mv0x;
-            int my = mb_y * 64 + y0 * 4 + pt.mv0y;
-            int fmx = mx >> 2, fmy = my >> 2;
-            smx0 = mx & 3; smy0 = my & 3;
-            int pad_r = smx0 ? 3 : 0, pad_b = smy0 ? 3 : 0;
-            int pad_l = smx0 ? 2 : 0, pad_t = smy0 ? 2 : 0;
-            start_fetch_patch_u16(&py0, &ls_ref_dma_y[0][0][0], &ls_ref_y[0][0][0], H264_REF_Y_STRIDE,
-                                  ls_get_lst_y[0], TAG_REF_Y0,
-                                  ls_hdr.ref_ea[0][pt.ref0][0], ls_hdr.ref_ls[0],
-                                  pw, ph, fmx - pad_l, fmy - pad_t, w + pad_l + pad_r, h + pad_t + pad_b,
-                                  pad_l, pad_t);
-            int cmx = mx >> 3, cmy = my >> 3;
-            cfx0 = mx & 7; cfy0 = my & 7;
-            start_fetch_patch_u16(&pcb0, &ls_ref_dma_c[0][0][0][0], &ls_ref_c[0][0][0][0], H264_REF_C_STRIDE,
-                                  ls_get_lst_c[0][0], TAG_REF_C0,
-                                  ls_hdr.ref_ea[0][pt.ref0][1], ls_hdr.ref_ls[1],
-                                  cw, ch, cmx, cmy, cw_p + (cfx0 ? 1 : 0), ch_p + (cfy0 ? 1 : 0), 0, 0);
-            start_fetch_patch_u16(&pcr0, &ls_ref_dma_c[0][1][0][0], &ls_ref_c[0][1][0][0], H264_REF_C_STRIDE,
-                                  ls_get_lst_c[0][1], TAG_REF_C0,
-                                  ls_hdr.ref_ea[0][pt.ref0][2], ls_hdr.ref_ls[1],
-                                  cw, ch, cmx, cmy, cw_p + (cfx0 ? 1 : 0), ch_p + (cfy0 ? 1 : 0), 0, 0);
-          }
-
-          if (has_l1) {
-            int mx = mb_x * 64 + x0 * 4 + pt.mv1x;
-            int my = mb_y * 64 + y0 * 4 + pt.mv1y;
-            int fmx = mx >> 2, fmy = my >> 2;
-            smx1 = mx & 3; smy1 = my & 3;
-            int pad_r = smx1 ? 3 : 0, pad_b = smy1 ? 3 : 0;
-            int pad_l = smx1 ? 2 : 0, pad_t = smy1 ? 2 : 0;
-            start_fetch_patch_u16(&py1, &ls_ref_dma_y[1][0][0], &ls_ref_y[1][0][0], H264_REF_Y_STRIDE,
-                                  ls_get_lst_y[1], TAG_REF_Y1,
-                                  ls_hdr.ref_ea[1][pt.ref1][0], ls_hdr.ref_ls[0],
-                                  pw, ph, fmx - pad_l, fmy - pad_t, w + pad_l + pad_r, h + pad_t + pad_b,
-                                  pad_l, pad_t);
-            int cmx = mx >> 3, cmy = my >> 3;
-            cfx1 = mx & 7; cfy1 = my & 7;
-            start_fetch_patch_u16(&pcb1, &ls_ref_dma_c[1][0][0][0], &ls_ref_c[1][0][0][0], H264_REF_C_STRIDE,
-                                  ls_get_lst_c[1][0], TAG_REF_C1,
-                                  ls_hdr.ref_ea[1][pt.ref1][1], ls_hdr.ref_ls[1],
-                                  cw, ch, cmx, cmy, cw_p + (cfx1 ? 1 : 0), ch_p + (cfy1 ? 1 : 0), 0, 0);
-            start_fetch_patch_u16(&pcr1, &ls_ref_dma_c[1][1][0][0], &ls_ref_c[1][1][0][0], H264_REF_C_STRIDE,
-                                  ls_get_lst_c[1][1], TAG_REF_C1,
-                                  ls_hdr.ref_ea[1][pt.ref1][2], ls_hdr.ref_ls[1],
-                                  cw, ch, cmx, cmy, cw_p + (cfx1 ? 1 : 0), ch_p + (cfy1 ? 1 : 0), 0, 0);
-          }
-
-          if (has_l0) {
-            if (py0.tag >= 0) spu_dma_wait((uint32_t)py0.tag);
-            mc_luma_qpel(dy, H264_LS_STRIDE_Y, py0.src, py0.stride, &ls_hv_tmp[0][0], w, h, smx0, smy0);
-            if (pcb0.tag >= 0 || pcr0.tag >= 0) spu_dma_wait(TAG_REF_C0);
-            mc_chroma_epel(dcb, H264_LS_STRIDE_C, pcb0.src, pcb0.stride, cw_p, ch_p, cfx0, cfy0);
-            mc_chroma_epel(dcr, H264_LS_STRIDE_C, pcr0.src, pcr0.stride, cw_p, ch_p, cfx0, cfy0);
-          }
-
-          if (has_l1) {
-            uint16_t *ty  = has_l0 ? &ls_tmp_y[0][0]  : dy;
-            uint16_t *tcb = has_l0 ? &ls_tmp_cb[0][0] : dcb;
-            uint16_t *tcr = has_l0 ? &ls_tmp_cr[0][0] : dcr;
-            int tys  = has_l0 ? 16 : H264_LS_STRIDE_Y;
-            int tcs  = has_l0 ? 8  : H264_LS_STRIDE_C;
-
-            if (py1.tag >= 0) spu_dma_wait((uint32_t)py1.tag);
-            mc_luma_qpel(ty, tys, py1.src, py1.stride, &ls_hv_tmp[0][0], w, h, smx1, smy1);
-            if (pcb1.tag >= 0 || pcr1.tag >= 0) spu_dma_wait(TAG_REF_C1);
-            mc_chroma_epel(tcb, tcs, pcb1.src, pcb1.stride, cw_p, ch_p, cfx1, cfy1);
-            mc_chroma_epel(tcr, tcs, pcr1.src, pcr1.stride, cw_p, ch_p, cfx1, cfy1);
-
-            if (has_l0) {
-              if (wt && ls_hdr.use_weight == 2) {
-                int w0 = ls_hdr.implicit_weight[pt.ref0][pt.ref1];
-                int w1 = 64 - w0;
-                apply_biweight(dy,  H264_LS_STRIDE_Y, ty,  tys, w,    h,    5, w0, w1, 0);
-                apply_biweight(dcb, H264_LS_STRIDE_C, tcb, tcs, cw_p, ch_p, 5, w0, w1, 0);
-                apply_biweight(dcr, H264_LS_STRIDE_C, tcr, tcs, cw_p, ch_p, 5, w0, w1, 0);
-              } else if (wt && ls_hdr.use_weight == 1) {
-                apply_biweight(dy, H264_LS_STRIDE_Y, ty, tys, w, h,
-                               ls_hdr.luma_log2_denom,
-                               ls_hdr.luma_weight[0][pt.ref0][0],
-                               ls_hdr.luma_weight[1][pt.ref1][0],
-                               ls_hdr.luma_weight[0][pt.ref0][1] + ls_hdr.luma_weight[1][pt.ref1][1]);
-                apply_biweight(dcb, H264_LS_STRIDE_C, tcb, tcs, cw_p, ch_p,
-                               ls_hdr.chroma_log2_denom,
-                               ls_hdr.chroma_weight[0][pt.ref0][0][0],
-                               ls_hdr.chroma_weight[1][pt.ref1][0][0],
-                               ls_hdr.chroma_weight[0][pt.ref0][0][1] + ls_hdr.chroma_weight[1][pt.ref1][0][1]);
-                apply_biweight(dcr, H264_LS_STRIDE_C, tcr, tcs, cw_p, ch_p,
-                               ls_hdr.chroma_log2_denom,
-                               ls_hdr.chroma_weight[0][pt.ref0][1][0],
-                               ls_hdr.chroma_weight[1][pt.ref1][1][0],
-                               ls_hdr.chroma_weight[0][pt.ref0][1][1] + ls_hdr.chroma_weight[1][pt.ref1][1][1]);
-              } else {
-                l2_avg_u16(dy,  H264_LS_STRIDE_Y, dy,  H264_LS_STRIDE_Y, ty,  tys, w,    h);
-                l2_avg_u16(dcb, H264_LS_STRIDE_C, dcb, H264_LS_STRIDE_C, tcb, tcs, cw_p, ch_p);
-                l2_avg_u16(dcr, H264_LS_STRIDE_C, dcr, H264_LS_STRIDE_C, tcr, tcs, cw_p, ch_p);
-              }
-            }
-          }
-
-          if (wt && (has_l0 ^ has_l1) && ls_hdr.use_weight == 1) {
-            int l = has_l1 ? 1 : 0;
-            int r = has_l1 ? pt.ref1 : pt.ref0;
-            apply_weight1(dy, H264_LS_STRIDE_Y, w, h,
-                          ls_hdr.luma_log2_denom,
-                          ls_hdr.luma_weight[l][r][0],
-                          ls_hdr.luma_weight[l][r][1]);
-            if (ls_hdr.use_weight_chroma) {
-              apply_weight1(dcb, H264_LS_STRIDE_C, cw_p, ch_p,
-                            ls_hdr.chroma_log2_denom,
-                            ls_hdr.chroma_weight[l][r][0][0],
-                            ls_hdr.chroma_weight[l][r][0][1]);
-              apply_weight1(dcr, H264_LS_STRIDE_C, cw_p, ch_p,
-                            ls_hdr.chroma_log2_denom,
-                            ls_hdr.chroma_weight[l][r][1][0],
-                            ls_hdr.chroma_weight[l][r][1][1]);
-            }
-          }
-        }
-
-        if (mh.has_residual) {
-          uint32_t mask = 0;
-          rr_read(&rr, &mask, 4);
-          for (int b = 0; b < 24; b++) {
-            if (!(mask & (1u << b)))
-              continue;
-            h264_rec_blk_t bh;
-            rr_read(&rr, &bh, sizeof(bh));
-            read_blk_coeffs(&rr, &bh, ls_coeff_buf);
-            apply_blk_idct(mb_y_dst, H264_LS_STRIDE_Y, mb_cb_dst, mb_cr_dst, H264_LS_STRIDE_C,
-                           &bh, ls_coeff_buf);
-          }
-        }
-      } else {
-        /* INTRA MB: load unfiltered top/left borders first (synchronizing row_prog if mb_y > 0) */
-        load_intra_borders(j, mb_x, mb_y);
-
-        h264_rec_intra_t ir;
-        rr_read(&rr, &ir, sizeof(ir));
-
-        uint32_t mask = 0;
-        if (mh.has_residual)
-          rr_read(&rr, &mask, 4);
-
-        /* Chroma intra prediction */
-        h264_pred8x8_chroma(mb_cb_dst, H264_LS_STRIDE_C, ir.chroma_mode);
-        h264_pred8x8_chroma(mb_cr_dst, H264_LS_STRIDE_C, ir.chroma_mode);
-
-        if (mh.mb_type == H264_MB_INTRA_4x4) {
-          for (int i = 0; i < 16; i++) {
-            int bx, by;
-            blk_xy4(i, &bx, &by);
-            h264_pred4x4(mb_y_dst + by * H264_LS_STRIDE_Y + bx, H264_LS_STRIDE_Y,
-                         ir.modes[i], (ir.tr_avail << i) & 0x8000);
-            if (mask & (1u << i)) {
-              h264_rec_blk_t bh;
-              rr_read(&rr, &bh, sizeof(bh));
-              read_blk_coeffs(&rr, &bh, ls_coeff_buf);
-              apply_blk_idct(mb_y_dst, H264_LS_STRIDE_Y, mb_cb_dst, mb_cr_dst, H264_LS_STRIDE_C,
-                             &bh, ls_coeff_buf);
-            }
-          }
-        } else if (mh.mb_type == H264_MB_INTRA_8x8) {
-          for (int i = 0; i < 16; i += 4) {
-            int bx, by;
-            blk_xy4(i, &bx, &by);
-            h264_pred8x8l(mb_y_dst + by * H264_LS_STRIDE_Y + bx, H264_LS_STRIDE_Y,
-                          ir.modes[i >> 2],
-                          (ir.tl_avail << i) & 0x8000,
-                          (ir.tr_avail << i) & 0x4000);
-            if (mask & (1u << i)) {
-              h264_rec_blk_t bh;
-              rr_read(&rr, &bh, sizeof(bh));
-              read_blk_coeffs(&rr, &bh, ls_coeff_buf);
-              apply_blk_idct(mb_y_dst, H264_LS_STRIDE_Y, mb_cb_dst, mb_cr_dst, H264_LS_STRIDE_C,
-                             &bh, ls_coeff_buf);
-            }
-          }
-        } else { /* INTRA_16x16 */
-          h264_pred16x16(mb_y_dst, H264_LS_STRIDE_Y, ir.modes[0]);
-          for (int i = 0; i < 16; i++) {
-            if (mask & (1u << i)) {
-              h264_rec_blk_t bh;
-              rr_read(&rr, &bh, sizeof(bh));
-              read_blk_coeffs(&rr, &bh, ls_coeff_buf);
-              apply_blk_idct(mb_y_dst, H264_LS_STRIDE_Y, mb_cb_dst, mb_cr_dst, H264_LS_STRIDE_C,
-                             &bh, ls_coeff_buf);
-            }
-          }
-        }
-
-        /* Chroma residuals */
-        for (int b = 16; b < 24; b++) {
-          if (mask & (1u << b)) {
-            h264_rec_blk_t bh;
-            rr_read(&rr, &bh, sizeof(bh));
-            read_blk_coeffs(&rr, &bh, ls_coeff_buf);
-            apply_blk_idct(mb_y_dst, H264_LS_STRIDE_Y, mb_cb_dst, mb_cr_dst, H264_LS_STRIDE_C,
-                           &bh, ls_coeff_buf);
-          }
-        }
-      }
-
-      /* Save right edge for next MB's intra prediction */
-      for (int r = 0; r < 16; r++) ls_left_y[r] = mb_y_dst[r * H264_LS_STRIDE_Y + 15];
-      for (int r = 0; r < 8; r++) {
-        ls_left_cb[r] = mb_cb_dst[r * H264_LS_STRIDE_C + 7];
-        ls_left_cr[r] = mb_cr_dst[r * H264_LS_STRIDE_C + 7];
-      }
-
-      /* Copy MB into outbound batch slot (mb_*_dst are 16-byte aligned) */
-      for (int r = 0; r < 16; r++) {
-        const vec_ushort8 *sp = (const vec_ushort8 *)(mb_y_dst + r * H264_LS_STRIDE_Y);
-        vec_ushort8 *dp = (vec_ushort8 *)ls_out[out_buf][batch_n].y[r];
-        dp[0] = sp[0];
-        dp[1] = sp[1];
-      }
-      for (int r = 0; r < 8; r++) {
-        *(vec_ushort8 *)ls_out[out_buf][batch_n].cb[r] = *(const vec_ushort8 *)(mb_cb_dst + r * H264_LS_STRIDE_C);
-        *(vec_ushort8 *)ls_out[out_buf][batch_n].cr[r] = *(const vec_ushort8 *)(mb_cr_dst + r * H264_LS_STRIDE_C);
-      }
-      batch_n++;
-
-      if (batch_n == H264_OUT_BATCH || mb_x == mb_w - 1) {
-        flush_out_batch(j, mb_y, batch_x0, batch_n, out_buf, &put_inflight[out_buf]);
-        out_buf ^= 1;
-        batch_x0 = mb_x + 1;
-        batch_n = 0;
-      }
-    }
-
-    if (put_inflight[0]) spu_dma_wait(TAG_PUT0);
-    if (put_inflight[1]) spu_dma_wait(TAG_PUT1);
-    rr_finish(&rr);
-  }
-}
-
 #include "h264_spu_pix.h"
-
-#else /* Portable Host Reference Entry Point (used for bit-exact verification) */
-
-static void host_fetch_patch_u16(uint16_t *dst, int dst_s, const uint16_t *plane, int plane_s,
-                                 int pw, int ph, int rx0, int ry0, int rw, int rh)
-{
-  for (int y = 0; y < rh; y++) {
-    int cy = h264_clamp(ry0 + y, 0, ph - 1);
-    for (int x = 0; x < rw; x++) {
-      int cx = h264_clamp(rx0 + x, 0, pw - 1);
-      dst[y * dst_s + x] = plane[cy * plane_s + cx];
-    }
-  }
-}
-
-void h264_host_recon_frame(uint16_t *cur_y, uint16_t *cur_cb, uint16_t *cur_cr,
-                           int ls_y_px, int ls_c_px, int pw, int ph, int mb_w, int mb_h,
-                           const h264_spu_recon_hdr_t *hdr,
-                           const uint16_t *const ref_y[2][H264_SPU_MAX_REFS],
-                           const uint16_t *const ref_cb[2][H264_SPU_MAX_REFS],
-                           const uint16_t *const ref_cr[2][H264_SPU_MAX_REFS],
-                           const h264_spu_row_entry_t *row_tab,
-                           const uint8_t *rec_buf)
-{
-  int cw = pw >> 1, ch = ph >> 1;
-  uint16_t ly[17][H264_LS_STRIDE_Y];
-  uint16_t lcb[9][H264_LS_STRIDE_C];
-  uint16_t lcr[9][H264_LS_STRIDE_C];
-  uint16_t ry[22][H264_REF_Y_STRIDE];
-  uint16_t rc[2][10][H264_REF_C_STRIDE];
-  uint16_t ty[16][16], tcb[8][8], tcr[8][8];
-  int16_t  hv_tmp[21][16];
-  int32_t  coeff[64];
-
-  for (int mb_y = 0; mb_y < mb_h; mb_y++) {
-    rec_reader_t rr = { rec_buf + row_tab[mb_y].off, 0, row_tab[mb_y].bytes };
-    for (int mb_x = 0; mb_x < mb_w; mb_x++) {
-      h264_rec_mb_t mh;
-      rr_read(&rr, &mh, sizeof(mh));
-
-      uint16_t *mb_y_dst  = &ly[1][H264_LS_ORIG_X];
-      uint16_t *mb_cb_dst = &lcb[1][H264_LS_ORIG_X];
-      uint16_t *mb_cr_dst = &lcr[1][H264_LS_ORIG_X];
-
-      if (mh.mb_type == H264_MB_INTRA_PCM) {
-        for (int r = 0; r < 16; r++) rr_read(&rr, mb_y_dst + r * H264_LS_STRIDE_Y, 32);
-        for (int r = 0; r < 8; r++)  rr_read(&rr, mb_cb_dst + r * H264_LS_STRIDE_C, 16);
-        for (int r = 0; r < 8; r++)  rr_read(&rr, mb_cr_dst + r * H264_LS_STRIDE_C, 16);
-      } else if (mh.mb_type == H264_MB_INTER) {
-        for (int p = 0; p < mh.n_parts; p++) {
-          h264_rec_part_t pt;
-          rr_read(&rr, &pt, sizeof(pt));
-          int x0 = pt.x0, y0 = pt.y0, w = pt.w, h = pt.h;
-          int cx0 = x0 >> 1, cy0 = y0 >> 1, cw_p = w >> 1, ch_p = h >> 1;
-          int has_l0 = (pt.flags & H264_PART_L0) != 0;
-          int has_l1 = (pt.flags & H264_PART_L1) != 0;
-          int wt     = (pt.flags & H264_PART_WEIGHTED) != 0;
-          uint16_t *dy  = mb_y_dst  + y0 * H264_LS_STRIDE_Y + x0;
-          uint16_t *dcb = mb_cb_dst + cy0 * H264_LS_STRIDE_C + cx0;
-          uint16_t *dcr = mb_cr_dst + cy0 * H264_LS_STRIDE_C + cx0;
-
-          if (has_l0) {
-            int mx = mb_x * 64 + x0 * 4 + pt.mv0x, my = mb_y * 64 + y0 * 4 + pt.mv0y;
-            int fmx = mx >> 2, fmy = my >> 2, smx = mx & 3, smy = my & 3;
-            int pr = smx ? 3 : 0, pb = smy ? 3 : 0, pl = smx ? 2 : 0, pt_m = smy ? 2 : 0;
-            host_fetch_patch_u16(&ry[0][0], H264_REF_Y_STRIDE, ref_y[0][pt.ref0], ls_y_px,
-                                 pw, ph, fmx - pl, fmy - pt_m, w + pl + pr, h + pt_m + pb);
-            mc_luma_qpel(dy, H264_LS_STRIDE_Y, &ry[pt_m][pl], H264_REF_Y_STRIDE, &hv_tmp[0][0], w, h, smx, smy);
-            int cmx = mx >> 3, cmy = my >> 3, cfx = mx & 7, cfy = my & 7;
-            host_fetch_patch_u16(&rc[0][0][0], H264_REF_C_STRIDE, ref_cb[0][pt.ref0], ls_c_px,
-                                 cw, ch, cmx, cmy, cw_p + (cfx ? 1 : 0), ch_p + (cfy ? 1 : 0));
-            mc_chroma_epel(dcb, H264_LS_STRIDE_C, &rc[0][0][0], H264_REF_C_STRIDE, cw_p, ch_p, cfx, cfy);
-            host_fetch_patch_u16(&rc[1][0][0], H264_REF_C_STRIDE, ref_cr[0][pt.ref0], ls_c_px,
-                                 cw, ch, cmx, cmy, cw_p + (cfx ? 1 : 0), ch_p + (cfy ? 1 : 0));
-            mc_chroma_epel(dcr, H264_LS_STRIDE_C, &rc[1][0][0], H264_REF_C_STRIDE, cw_p, ch_p, cfx, cfy);
-          }
-          if (has_l1) {
-            uint16_t *py  = has_l0 ? &ty[0][0]  : dy;
-            uint16_t *pcb = has_l0 ? &tcb[0][0] : dcb;
-            uint16_t *pcr = has_l0 ? &tcr[0][0] : dcr;
-            int pys = has_l0 ? 16 : H264_LS_STRIDE_Y;
-            int pcs = has_l0 ? 8  : H264_LS_STRIDE_C;
-            int mx = mb_x * 64 + x0 * 4 + pt.mv1x, my = mb_y * 64 + y0 * 4 + pt.mv1y;
-            int fmx = mx >> 2, fmy = my >> 2, smx = mx & 3, smy = my & 3;
-            int pr = smx ? 3 : 0, pb = smy ? 3 : 0, pl = smx ? 2 : 0, pt_m = smy ? 2 : 0;
-            host_fetch_patch_u16(&ry[0][0], H264_REF_Y_STRIDE, ref_y[1][pt.ref1], ls_y_px,
-                                 pw, ph, fmx - pl, fmy - pt_m, w + pl + pr, h + pt_m + pb);
-            mc_luma_qpel(py, pys, &ry[pt_m][pl], H264_REF_Y_STRIDE, &hv_tmp[0][0], w, h, smx, smy);
-            int cmx = mx >> 3, cmy = my >> 3, cfx = mx & 7, cfy = my & 7;
-            host_fetch_patch_u16(&rc[0][0][0], H264_REF_C_STRIDE, ref_cb[1][pt.ref1], ls_c_px,
-                                 cw, ch, cmx, cmy, cw_p + (cfx ? 1 : 0), ch_p + (cfy ? 1 : 0));
-            mc_chroma_epel(pcb, pcs, &rc[0][0][0], H264_REF_C_STRIDE, cw_p, ch_p, cfx, cfy);
-            host_fetch_patch_u16(&rc[1][0][0], H264_REF_C_STRIDE, ref_cr[1][pt.ref1], ls_c_px,
-                                 cw, ch, cmx, cmy, cw_p + (cfx ? 1 : 0), ch_p + (cfy ? 1 : 0));
-            mc_chroma_epel(pcr, pcs, &rc[1][0][0], H264_REF_C_STRIDE, cw_p, ch_p, cfx, cfy);
-            if (has_l0) {
-              if (wt && hdr->use_weight == 2) {
-                int w0 = hdr->implicit_weight[pt.ref0][pt.ref1], w1 = 64 - w0;
-                apply_biweight(dy, H264_LS_STRIDE_Y, py, pys, w, h, 5, w0, w1, 0);
-                apply_biweight(dcb, H264_LS_STRIDE_C, pcb, pcs, cw_p, ch_p, 5, w0, w1, 0);
-                apply_biweight(dcr, H264_LS_STRIDE_C, pcr, pcs, cw_p, ch_p, 5, w0, w1, 0);
-              } else if (wt && hdr->use_weight == 1) {
-                apply_biweight(dy, H264_LS_STRIDE_Y, py, pys, w, h, hdr->luma_log2_denom,
-                               hdr->luma_weight[0][pt.ref0][0], hdr->luma_weight[1][pt.ref1][0],
-                               hdr->luma_weight[0][pt.ref0][1] + hdr->luma_weight[1][pt.ref1][1]);
-                apply_biweight(dcb, H264_LS_STRIDE_C, pcb, pcs, cw_p, ch_p, hdr->chroma_log2_denom,
-                               hdr->chroma_weight[0][pt.ref0][0][0], hdr->chroma_weight[1][pt.ref1][0][0],
-                               hdr->chroma_weight[0][pt.ref0][0][1] + hdr->chroma_weight[1][pt.ref1][0][1]);
-                apply_biweight(dcr, H264_LS_STRIDE_C, pcr, pcs, cw_p, ch_p, hdr->chroma_log2_denom,
-                               hdr->chroma_weight[0][pt.ref0][1][0], hdr->chroma_weight[1][pt.ref1][1][0],
-                               hdr->chroma_weight[0][pt.ref0][1][1] + hdr->chroma_weight[1][pt.ref1][1][1]);
-              } else {
-                l2_avg_u16(dy, H264_LS_STRIDE_Y, dy, H264_LS_STRIDE_Y, py, pys, w, h);
-                l2_avg_u16(dcb, H264_LS_STRIDE_C, dcb, H264_LS_STRIDE_C, pcb, pcs, cw_p, ch_p);
-                l2_avg_u16(dcr, H264_LS_STRIDE_C, dcr, H264_LS_STRIDE_C, pcr, pcs, cw_p, ch_p);
-              }
-            }
-          }
-          if (wt && (has_l0 ^ has_l1) && hdr->use_weight == 1) {
-            int l = has_l1 ? 1 : 0, r = has_l1 ? pt.ref1 : pt.ref0;
-            apply_weight1(dy, H264_LS_STRIDE_Y, w, h, hdr->luma_log2_denom,
-                          hdr->luma_weight[l][r][0], hdr->luma_weight[l][r][1]);
-            if (hdr->use_weight_chroma) {
-              apply_weight1(dcb, H264_LS_STRIDE_C, cw_p, ch_p, hdr->chroma_log2_denom,
-                            hdr->chroma_weight[l][r][0][0], hdr->chroma_weight[l][r][0][1]);
-              apply_weight1(dcr, H264_LS_STRIDE_C, cw_p, ch_p, hdr->chroma_log2_denom,
-                            hdr->chroma_weight[l][r][1][0], hdr->chroma_weight[l][r][1][1]);
-            }
-          }
-        }
-        if (mh.has_residual) {
-          uint32_t mask = 0;
-          rr_read(&rr, &mask, 4);
-          for (int b = 0; b < 24; b++) {
-            if (!(mask & (1u << b))) continue;
-            h264_rec_blk_t bh;
-            rr_read(&rr, &bh, sizeof(bh));
-            read_blk_coeffs(&rr, &bh, coeff);
-            apply_blk_idct(mb_y_dst, H264_LS_STRIDE_Y, mb_cb_dst, mb_cr_dst, H264_LS_STRIDE_C, &bh, coeff);
-          }
-        }
-      } else {
-        if (mb_x > 0) {
-          for (int y = 0; y < 16; y++) ly[1 + y][H264_LS_ORIG_X - 1] = cur_y[(mb_y * 16 + y) * ls_y_px + mb_x * 16 - 1];
-          for (int y = 0; y < 8; y++) {
-            lcb[1 + y][H264_LS_ORIG_X - 1] = cur_cb[(mb_y * 8 + y) * ls_c_px + mb_x * 8 - 1];
-            lcr[1 + y][H264_LS_ORIG_X - 1] = cur_cr[(mb_y * 8 + y) * ls_c_px + mb_x * 8 - 1];
-          }
-        }
-        if (mb_y > 0) {
-          int x0 = (mb_x > 0) ? (mb_x * 16 - 1) : 0;
-          int x1 = (mb_x * 16 + 32 < pw) ? (mb_x * 16 + 31) : (pw - 1);
-          memcpy(&ly[0][mb_x > 0 ? (H264_LS_ORIG_X - 1) : H264_LS_ORIG_X], &cur_y[(mb_y * 16 - 1) * ls_y_px + x0], (size_t)(x1 - x0 + 1) * 2);
-          int cx0 = (mb_x > 0) ? (mb_x * 8 - 1) : 0;
-          int cx1 = (mb_x * 8 + 8 < cw) ? (mb_x * 8 + 7) : (cw - 1);
-          memcpy(&lcb[0][mb_x > 0 ? (H264_LS_ORIG_X - 1) : H264_LS_ORIG_X], &cur_cb[(mb_y * 8 - 1) * ls_c_px + cx0], (size_t)(cx1 - cx0 + 1) * 2);
-          memcpy(&lcr[0][mb_x > 0 ? (H264_LS_ORIG_X - 1) : H264_LS_ORIG_X], &cur_cr[(mb_y * 8 - 1) * ls_c_px + cx0], (size_t)(cx1 - cx0 + 1) * 2);
-        }
-        h264_rec_intra_t ir;
-        rr_read(&rr, &ir, sizeof(ir));
-        uint32_t mask = 0;
-        if (mh.has_residual) rr_read(&rr, &mask, 4);
-        h264_pred8x8_chroma(mb_cb_dst, H264_LS_STRIDE_C, ir.chroma_mode);
-        h264_pred8x8_chroma(mb_cr_dst, H264_LS_STRIDE_C, ir.chroma_mode);
-        if (mh.mb_type == H264_MB_INTRA_4x4) {
-          for (int i = 0; i < 16; i++) {
-            int bx, by;
-            blk_xy4(i, &bx, &by);
-            h264_pred4x4(mb_y_dst + by * H264_LS_STRIDE_Y + bx, H264_LS_STRIDE_Y,
-                         ir.modes[i], (ir.tr_avail << i) & 0x8000);
-            if (mask & (1u << i)) {
-              h264_rec_blk_t bh;
-              rr_read(&rr, &bh, sizeof(bh));
-              read_blk_coeffs(&rr, &bh, coeff);
-              apply_blk_idct(mb_y_dst, H264_LS_STRIDE_Y, mb_cb_dst, mb_cr_dst, H264_LS_STRIDE_C, &bh, coeff);
-            }
-          }
-        } else if (mh.mb_type == H264_MB_INTRA_8x8) {
-          for (int i = 0; i < 16; i += 4) {
-            int bx, by;
-            blk_xy4(i, &bx, &by);
-            h264_pred8x8l(mb_y_dst + by * H264_LS_STRIDE_Y + bx, H264_LS_STRIDE_Y,
-                          ir.modes[i >> 2], (ir.tl_avail << i) & 0x8000, (ir.tr_avail << i) & 0x4000);
-            if (mask & (1u << i)) {
-              h264_rec_blk_t bh;
-              rr_read(&rr, &bh, sizeof(bh));
-              read_blk_coeffs(&rr, &bh, coeff);
-              apply_blk_idct(mb_y_dst, H264_LS_STRIDE_Y, mb_cb_dst, mb_cr_dst, H264_LS_STRIDE_C, &bh, coeff);
-            }
-          }
-        } else {
-          h264_pred16x16(mb_y_dst, H264_LS_STRIDE_Y, ir.modes[0]);
-          for (int i = 0; i < 16; i++) {
-            if (mask & (1u << i)) {
-              h264_rec_blk_t bh;
-              rr_read(&rr, &bh, sizeof(bh));
-              read_blk_coeffs(&rr, &bh, coeff);
-              apply_blk_idct(mb_y_dst, H264_LS_STRIDE_Y, mb_cb_dst, mb_cr_dst, H264_LS_STRIDE_C, &bh, coeff);
-            }
-          }
-        }
-        for (int b = 16; b < 24; b++) {
-          if (mask & (1u << b)) {
-            h264_rec_blk_t bh;
-            rr_read(&rr, &bh, sizeof(bh));
-            read_blk_coeffs(&rr, &bh, coeff);
-            apply_blk_idct(mb_y_dst, H264_LS_STRIDE_Y, mb_cb_dst, mb_cr_dst, H264_LS_STRIDE_C, &bh, coeff);
-          }
-        }
-      }
-
-      for (int r = 0; r < 16; r++)
-        memcpy(&cur_y[(mb_y * 16 + r) * ls_y_px + mb_x * 16], mb_y_dst + r * H264_LS_STRIDE_Y, 32);
-      for (int r = 0; r < 8; r++) {
-        memcpy(&cur_cb[(mb_y * 8 + r) * ls_c_px + mb_x * 8], mb_cb_dst + r * H264_LS_STRIDE_C, 16);
-        memcpy(&cur_cr[(mb_y * 8 + r) * ls_c_px + mb_x * 8], mb_cr_dst + r * H264_LS_STRIDE_C, 16);
-      }
-    }
-  }
-}
-
 #endif /* __SPU__ */

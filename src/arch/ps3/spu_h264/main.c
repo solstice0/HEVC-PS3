@@ -17,7 +17,6 @@
 #include "h264_spu_job.h"
 #include "../spu_hevc/spu_dma.h"
 
-void h264_spu_recon_rows(const h264_spu_job_t *j);
 void h264_spu_pack_rsx(const h264_spu_job_t *j);
 uint32_t h264_spu_pix_rows(const h264_spu_job_t *j);
 
@@ -56,9 +55,6 @@ int main(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3)
 
     uint32_t status = 0;
     switch (ls_job.cmd) {
-      case H264_SPU_CMD_RECON_ROWS:
-        h264_spu_recon_rows(&ls_job);
-        break;
       case H264_SPU_CMD_PACK_RSX:
         h264_spu_pack_rsx(&ls_job);
         break;

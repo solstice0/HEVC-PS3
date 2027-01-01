@@ -55,7 +55,7 @@ extern void ff_ps3_h264_attach_full(AVCodecContext *avctx, void *full_cb, void *
 #define H264_CELL_POOL_MAX_SLOTS 8
 #define H264_MB_ROUND_UP(x)      (((size_t)(x) + 0xFFFFFu) & ~(size_t)0xFFFFFu)
 #define H264_PITCH_ALIGN(x)      (((x) + 63) & ~63)
-#define H264_HI10_BUILD_MARKER   "H264-Hi10-FullSPU-SIMD-p5 (" __DATE__ " " __TIME__ ")"
+#define H264_HI10_BUILD_MARKER   "H264-FullSPU-SIMD-p6 (" __DATE__ " " __TIME__ ")"
 
 extern volatile uint32_t glw_ps3_frame_hb;
 extern volatile uint32_t glw_ps3_phase;
@@ -385,7 +385,7 @@ static void h264_update_metainfo(ps3_h264_dec_t *hd, int w, int h, int bit_depth
   char info[64];
   snprintf(info, sizeof(info), "H.264 %dx%d %dbit (%s)",
            w, h, bit_depth,
-           using_cell ? "Hi10 SPU-Pack" : "Hi10 LAVC");
+           using_cell ? "SPU" : "LAVC");
   prop_set_string(hd->metainfo, info);
 }
 
@@ -563,7 +563,8 @@ static void h264_deliver_frame(ps3_h264_dec_t *hd, video_decoder_t *vd,
   int pool_refs = 0;
   uint32_t busy_mask = 0;
   if (hd->cell_pool != NULL && hd->spu != NULL &&
-      frame->format == AV_PIX_FMT_YUV420P10BE) {
+      (frame->format == AV_PIX_FMT_YUV420P10BE ||
+       frame->format == AV_PIX_FMT_YUV420P)) {
     slot = h264_cell_pool_acquire(hd, hd->cell_pool, &pool_refs, &busy_mask);
   }
 
@@ -572,7 +573,7 @@ static void h264_deliver_frame(ps3_h264_dec_t *hd, video_decoder_t *vd,
     const int32_t src_linesize[3] = { frame->linesize[0], frame->linesize[1], frame->linesize[2] };
 
     const int64_t pck_t0 = arch_get_ts();
-    ps3_h264_spu_pack_rsx(hd->spu, (uint32_t)w, (uint32_t)h,
+    ps3_h264_spu_pack_rsx(hd->spu, (uint32_t)w, (uint32_t)h, (uint32_t)bit_depth,
                           src_data, src_linesize,
                           slot->ptr, slot->pitch);
     hd->win_pack_us += (uint64_t)(arch_get_ts() - pck_t0);
@@ -835,9 +836,18 @@ static int ps3_h264_codec_create(media_codec_t *mc, const media_codec_params_t *
   if (mc->codec_id != AV_CODEC_ID_H264 || mp == NULL || mcp == NULL)
     return 1;
 
-  if (mcp->profile != AV_PROFILE_H264_HIGH_10 &&
-      mcp->profile != AV_PROFILE_H264_HIGH_10_INTRA)
-    return 1;
+  switch (mcp->profile) {
+    case AV_PROFILE_H264_BASELINE:
+    case AV_PROFILE_H264_CONSTRAINED_BASELINE:
+    case AV_PROFILE_H264_MAIN:
+    case AV_PROFILE_H264_EXTENDED:
+    case AV_PROFILE_H264_HIGH:
+    case AV_PROFILE_H264_HIGH_10:
+    case AV_PROFILE_H264_HIGH_10_INTRA:
+      break;
+    default:
+      return 1;
+  }
 
   const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
   if (codec == NULL)
@@ -890,7 +900,7 @@ static int ps3_h264_codec_create(media_codec_t *mc, const media_codec_params_t *
   }
 
   if (avcodec_open2(ctx, codec, NULL) < 0) {
-    TRACE(TRACE_ERROR, "PS3_H264", "avcodec_open2(H.264 High 10) failed");
+    TRACE(TRACE_ERROR, "PS3_H264", "avcodec_open2(H.264) failed");
     avcodec_free_context(&ctx);
     ps3_h264_spu_destroy(hd->spu);
     av_frame_free(&hd->frame);

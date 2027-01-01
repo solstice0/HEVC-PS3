@@ -128,6 +128,11 @@ static uint16_t ls_top4_put[2][H264_OUT_BATCH][4 * 16 + 4 * 8 + 4 * 8] __attribu
 static uint16_t ls_top4_get[2][4 * 16 + 4 * 8 + 4 * 8] __attribute__((aligned(16)));
 static mfc_list_element_t ls_top4_get_lst[2][12] __attribute__((aligned(16)));
 static mfc_list_element_t ls_top4_lst[2][H264_OUT_BATCH][16] __attribute__((aligned(16)));
+static uint8_t  ls_out8_y[2][16 * H264_OUT_BATCH * 16] __attribute__((aligned(128)));
+static uint8_t  ls_out8_cb[2][8 * H264_OUT_BATCH * 8]  __attribute__((aligned(128)));
+static uint8_t  ls_out8_cr[2][8 * H264_OUT_BATCH * 8]  __attribute__((aligned(128)));
+static uint8_t  ls_top4_put8[2][4 * 64 + 4 * 32 + 4 * 32] __attribute__((aligned(16)));
+static uint8_t  ls_top4_get8[2][12][16] __attribute__((aligned(16)));
 
 /* Outbound colocated MV / mb_type / ref_index batch buffers */
 static int16_t  ls_col_mv[2][2][4][H264_OUT_BATCH * 4 * 2] __attribute__((aligned(16)));
@@ -413,6 +418,17 @@ static uint32_t pix_wait_row_ready(int prev_row, uint32_t need, uint32_t mb_w)
 
 static void pix_start_top4_get(int mb_x, int mb_y, int slot, uint32_t tag)
 {
+  if (g_bd_shift == 0) {
+    uint64_t ty_ea  = ls_phdr.cur_data_ea[0] + (int64_t)(mb_y * 16 - 4) * ls_phdr.cur_ls[0] + (uint32_t)(mb_x * 16);
+    uint64_t cb_al  = ls_phdr.cur_data_ea[1] + (int64_t)(mb_y * 8 - 4)  * ls_phdr.cur_ls[1] + (uint32_t)((mb_x & ~1) * 8);
+    uint64_t cr_al  = ls_phdr.cur_data_ea[2] + (int64_t)(mb_y * 8 - 4)  * ls_phdr.cur_ls[1] + (uint32_t)((mb_x & ~1) * 8);
+    for (int r = 0; r < 4; r++) {
+      mfc_get(ls_top4_get8[slot][r],     ty_ea + (int64_t)r * ls_phdr.cur_ls[0], 16u, tag, 0, 0);
+      mfc_get(ls_top4_get8[slot][4 + r], cb_al + (int64_t)r * ls_phdr.cur_ls[1], 16u, tag, 0, 0);
+      mfc_get(ls_top4_get8[slot][8 + r], cr_al + (int64_t)r * ls_phdr.cur_ls[1], 16u, tag, 0, 0);
+    }
+    return;
+  }
   uint64_t ty_ea  = ls_phdr.cur_data_ea[0] + (int64_t)(mb_y * 16 - 4) * ls_phdr.cur_ls[0] + (uint32_t)(mb_x * 32);
   uint64_t tcb_ea = ls_phdr.cur_data_ea[1] + (int64_t)(mb_y * 8 - 4)  * ls_phdr.cur_ls[1] + (uint32_t)(mb_x * 16);
   uint64_t tcr_ea = ls_phdr.cur_data_ea[2] + (int64_t)(mb_y * 8 - 4)  * ls_phdr.cur_ls[1] + (uint32_t)(mb_x * 16);
@@ -1037,7 +1053,7 @@ static inline void pix_filter_luma4_vec(vec_int4 p3, vec_int4 *p2_io, vec_int4 *
   if (bs < 4) {
     vec_uint4 ap = spu_cmpgt(vb, pix_vabs_i4(spu_sub(p2, p0)));
     vec_uint4 aq = spu_cmpgt(vb, pix_vabs_i4(spu_sub(q2, q0)));
-    vec_int4 vtc0 = spu_splats(tc0_8 << 2);
+    vec_int4 vtc0 = spu_splats(tc0_8 << g_bd_shift);
     vec_int4 tc = spu_add(vtc0, spu_add(spu_and((vec_int4)ap, vone), spu_and((vec_int4)aq, vone)));
     if (tc0_8) {
       vec_int4 ntc0 = spu_sub(zero, vtc0);
@@ -1094,7 +1110,7 @@ static inline void pix_filter_chroma4_vec(vec_int4 p1, vec_int4 *p0_io, vec_int4
                   spu_and(spu_cmpgt(vb, pix_vabs_i4(spu_sub(p1, p0))),
                           spu_cmpgt(vb, pix_vabs_i4(spu_sub(q1, q0))))));
   if (bs < 4) {
-    vec_int4 tc = spu_splats((tc0_8 << 2) + 1);
+    vec_int4 tc = spu_splats((tc0_8 << g_bd_shift) + 1);
     vec_int4 delta = pix_vclamp_i4(
       spu_rlmaska(spu_add(spu_add(spu_sl(spu_sub(q0, p0), 2), spu_sub(p1, q1)), vfour), -3),
       spu_sub(zero, tc), tc);
@@ -1172,8 +1188,9 @@ static void pix_deblock_mb(int mb_x, int mb_y)
   int qpl = (mb_x > 0) ? ls_mbi_left.qp : 0;
   int qpt = (mb_y > 0) ? t->qp : 0;
   int qp  = q->qp;
-  int ao  = ls_phdr.alpha_offset - 12;
-  int bo  = ls_phdr.beta_offset  - 12;
+  int bds = g_bd_shift;
+  int ao  = ls_phdr.alpha_offset - 6 * bds;
+  int bo  = ls_phdr.beta_offset  - 6 * bds;
   const vec_uchar16 m_hi = { 0,0,0,0,0,0,0,0, 0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff };
   const vec_uint4 all_m  = { 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu };
   const vec_uint4 lo2_m  = { 0xffffffffu, 0xffffffffu, 0u, 0u };
@@ -1188,8 +1205,8 @@ static void pix_deblock_mb(int mb_x, int mb_y)
     int qpav = (qpp + qp + 1) >> 1;
     int ia = h264_clamp(qpav + ao, 0, 51);
     int ib = h264_clamp(qpav + bo, 0, 51);
-    int alpha = (int)pix_deb_alpha[ia] << 2;
-    int beta  = (int)pix_deb_beta[ib]  << 2;
+    int alpha = (int)pix_deb_alpha[ia] << bds;
+    int beta  = (int)pix_deb_beta[ib]  << bds;
     if (!alpha || !beta)
       continue;
     const uint8_t *tc0 = pix_deb_tc0[ia];
@@ -1228,8 +1245,8 @@ static void pix_deblock_mb(int mb_x, int mb_y)
     int qpav = (qpp + qp + 1) >> 1;
     int ia = h264_clamp(qpav + ao, 0, 51);
     int ib = h264_clamp(qpav + bo, 0, 51);
-    int alpha = (int)pix_deb_alpha[ia] << 2;
-    int beta  = (int)pix_deb_beta[ib]  << 2;
+    int alpha = (int)pix_deb_alpha[ia] << bds;
+    int beta  = (int)pix_deb_beta[ib]  << bds;
     if (!alpha || !beta)
       continue;
     const uint8_t *tc0 = pix_deb_tc0[ia];
@@ -1271,8 +1288,8 @@ static void pix_deblock_mb(int mb_x, int mb_y)
       int qpav = (qpp + qq + 1) >> 1;
       int ia = h264_clamp(qpav + ao, 0, 51);
       int ib = h264_clamp(qpav + bo, 0, 51);
-      int alpha = (int)pix_deb_alpha[ia] << 2;
-      int beta  = (int)pix_deb_beta[ib]  << 2;
+      int alpha = (int)pix_deb_alpha[ia] << bds;
+      int beta  = (int)pix_deb_beta[ib]  << bds;
       if (!alpha || !beta)
         continue;
       const uint8_t *tc0 = pix_deb_tc0[ia];
@@ -1314,8 +1331,8 @@ static void pix_deblock_mb(int mb_x, int mb_y)
       int qpav = (qpp + qq + 1) >> 1;
       int ia = h264_clamp(qpav + ao, 0, 51);
       int ib = h264_clamp(qpav + bo, 0, 51);
-      int alpha = (int)pix_deb_alpha[ia] << 2;
-      int beta  = (int)pix_deb_beta[ib]  << 2;
+      int alpha = (int)pix_deb_alpha[ia] << bds;
+      int beta  = (int)pix_deb_beta[ib]  << bds;
       if (!alpha || !beta)
         continue;
       const uint8_t *tc0 = pix_deb_tc0[ia];
@@ -1340,6 +1357,31 @@ static void pix_deblock_mb(int mb_x, int mb_y)
   }
 }
 
+static void pix_put_rows8_c(uint8_t *buf, uint64_t base_ea, int32_t ls,
+                            int nrows, int count, mfc_list_element_t *lst, uint32_t tag)
+{
+  if (count == 4 || count == 2) {
+    uint32_t rb = (uint32_t)count * 8u;
+    for (int r = 0; r < nrows; r++) {
+      lst[r].notify = 0; lst[r].size = rb;
+      lst[r].eal = (uint32_t)(base_ea + (int64_t)r * ls);
+    }
+    mfc_putl(buf, base_ea, lst, (uint32_t)nrows * sizeof(mfc_list_element_t), tag, 0, 0);
+  } else if (count == 3) {
+    for (int r = 0; r < nrows; r++) {
+      lst[r].notify = 0; lst[r].size = 16u;
+      lst[r].eal = (uint32_t)(base_ea + (int64_t)r * ls);
+    }
+    mfc_putl(buf, base_ea, lst, (uint32_t)nrows * sizeof(mfc_list_element_t), tag, 0, 0);
+    uint8_t *b1 = buf + nrows * 16;
+    for (int r = 0; r < nrows; r++)
+      mfc_put(b1 + r * 16, base_ea + 16u + (int64_t)r * ls, 8u, tag, 0, 0);
+  } else {
+    for (int r = 0; r < nrows; r++)
+      mfc_put(buf + r * 16, base_ea + (int64_t)r * ls, 8u, tag, 0, 0);
+  }
+}
+
 /* Flush finalized MBs + top-4 updated rows + row_nb + optional col fields */
 static void pix_flush_batch(int mb_y, int x_start, int count, int total_mb_w,
                             int has_top4, int buf_idx, int *put_inflight, int final_row_flush)
@@ -1349,49 +1391,140 @@ static void pix_flush_batch(int mb_y, int x_start, int count, int total_mb_w,
     spu_dma_wait(tag);
 
   if (count > 0) {
-    uint64_t y_ea0  = ls_phdr.cur_data_ea[0] + (int64_t)(mb_y * 16) * ls_phdr.cur_ls[0] + (uint32_t)(x_start * 32);
-    uint64_t cb_ea0 = ls_phdr.cur_data_ea[1] + (int64_t)(mb_y * 8)  * ls_phdr.cur_ls[1] + (uint32_t)(x_start * 16);
-    uint64_t cr_ea0 = ls_phdr.cur_data_ea[2] + (int64_t)(mb_y * 8)  * ls_phdr.cur_ls[1] + (uint32_t)(x_start * 16);
-
-    for (int m = 0; m < count; m++) {
-      mfc_list_element_t *ly = &ls_put_lst[buf_idx][m][0];
-      mfc_list_element_t *lc = &ls_put_lst[buf_idx][m][16];
-      mfc_list_element_t *lr = &ls_put_lst[buf_idx][m][24];
+    if (g_bd_shift == 0) {
+      static const vec_uchar16 pk = { 1,3,5,7,9,11,13,15, 17,19,21,23,25,27,29,31 };
+      uint8_t *oy = ls_out8_y[buf_idx];
+      uint8_t *oc = ls_out8_cb[buf_idx];
+      uint8_t *or_ = ls_out8_cr[buf_idx];
+      int yb = count * 16;
       for (int r = 0; r < 16; r++) {
-        ly[r].notify = 0; ly[r].size = 32u;
-        ly[r].eal = (uint32_t)(y_ea0 + (uint32_t)m * 32u + (int64_t)r * ls_phdr.cur_ls[0]);
+        uint8_t *dy = oy + r * yb;
+        for (int m = 0; m < count; m++) {
+          const vec_uchar16 *sp = (const vec_uchar16 *)(const void *)ls_out[buf_idx][m].y[r];
+          *(vec_uchar16 *)(dy + m * 16) = spu_shuffle(sp[0], sp[1], pk);
+        }
       }
-      mfc_putl(ls_out[buf_idx][m].y, y_ea0 + (uint32_t)m * 32u,
-               ly, 16u * sizeof(mfc_list_element_t), tag, 0, 0);
-
+      int cs = (count == 4) ? 32 : 16;
       for (int r = 0; r < 8; r++) {
-        lc[r].notify = 0; lc[r].size = 16u;
-        lc[r].eal = (uint32_t)(cb_ea0 + (uint32_t)m * 16u + (int64_t)r * ls_phdr.cur_ls[1]);
+        for (int m = 0; m < count; m += 2) {
+          if (m + 1 < count) {
+            *(vec_uchar16 *)(oc + r * cs + m * 8) =
+              spu_shuffle((vec_uchar16)(*(const vec_ushort8 *)ls_out[buf_idx][m].cb[r]),
+                          (vec_uchar16)(*(const vec_ushort8 *)ls_out[buf_idx][m + 1].cb[r]), pk);
+            *(vec_uchar16 *)(or_ + r * cs + m * 8) =
+              spu_shuffle((vec_uchar16)(*(const vec_ushort8 *)ls_out[buf_idx][m].cr[r]),
+                          (vec_uchar16)(*(const vec_ushort8 *)ls_out[buf_idx][m + 1].cr[r]), pk);
+          } else {
+            uint8_t *dc = (count == 3) ? (oc + 8 * 16 + r * 16) : (oc + r * 16);
+            uint8_t *dr = (count == 3) ? (or_ + 8 * 16 + r * 16) : (or_ + r * 16);
+            vec_uchar16 vc = spu_shuffle((vec_uchar16)(*(const vec_ushort8 *)ls_out[buf_idx][m].cb[r]),
+                                         (vec_uchar16)(*(const vec_ushort8 *)ls_out[buf_idx][m].cb[r]), pk);
+            vec_uchar16 vr = spu_shuffle((vec_uchar16)(*(const vec_ushort8 *)ls_out[buf_idx][m].cr[r]),
+                                         (vec_uchar16)(*(const vec_ushort8 *)ls_out[buf_idx][m].cr[r]), pk);
+            memcpy(dc, &vc, 8u);
+            memcpy(dr, &vr, 8u);
+          }
+        }
       }
-      mfc_putl(ls_out[buf_idx][m].cb, cb_ea0 + (uint32_t)m * 16u,
-               lc, 8u * sizeof(mfc_list_element_t), tag, 0, 0);
 
-      for (int r = 0; r < 8; r++) {
-        lr[r].notify = 0; lr[r].size = 16u;
-        lr[r].eal = (uint32_t)(cr_ea0 + (uint32_t)m * 16u + (int64_t)r * ls_phdr.cur_ls[1]);
+      uint64_t y_ea0  = ls_phdr.cur_data_ea[0] + (int64_t)(mb_y * 16) * ls_phdr.cur_ls[0] + (uint32_t)(x_start * 16);
+      uint64_t cb_ea0 = ls_phdr.cur_data_ea[1] + (int64_t)(mb_y * 8)  * ls_phdr.cur_ls[1] + (uint32_t)(x_start * 8);
+      uint64_t cr_ea0 = ls_phdr.cur_data_ea[2] + (int64_t)(mb_y * 8)  * ls_phdr.cur_ls[1] + (uint32_t)(x_start * 8);
+      mfc_list_element_t *ly = &ls_put_lst[buf_idx][0][0];
+      for (int r = 0; r < 16; r++) {
+        ly[r].notify = 0; ly[r].size = (uint32_t)yb;
+        ly[r].eal = (uint32_t)(y_ea0 + (int64_t)r * ls_phdr.cur_ls[0]);
       }
-      mfc_putl(ls_out[buf_idx][m].cr, cr_ea0 + (uint32_t)m * 16u,
-               lr, 8u * sizeof(mfc_list_element_t), tag, 0, 0);
+      mfc_putl(oy, y_ea0, ly, 16u * sizeof(mfc_list_element_t), tag, 0, 0);
+      pix_put_rows8_c(oc,  cb_ea0, ls_phdr.cur_ls[1], 8, count, &ls_put_lst[buf_idx][1][0], tag);
+      pix_put_rows8_c(or_, cr_ea0, ls_phdr.cur_ls[1], 8, count, &ls_put_lst[buf_idx][2][0], tag);
 
       if (has_top4) {
-        mfc_list_element_t *tl = ls_top4_lst[buf_idx][m];
-        uint64_t ty_ea  = ls_phdr.cur_data_ea[0] + (int64_t)(mb_y * 16 - 4) * ls_phdr.cur_ls[0] + (uint32_t)((x_start + m) * 32);
-        uint64_t tcb_ea = ls_phdr.cur_data_ea[1] + (int64_t)(mb_y * 8 - 4)  * ls_phdr.cur_ls[1] + (uint32_t)((x_start + m) * 16);
-        uint64_t tcr_ea = ls_phdr.cur_data_ea[2] + (int64_t)(mb_y * 8 - 4)  * ls_phdr.cur_ls[1] + (uint32_t)((x_start + m) * 16);
+        uint8_t *t4y  = ls_top4_put8[buf_idx];
+        uint8_t *t4cb = t4y + 4 * 64;
+        uint8_t *t4cr = t4cb + 4 * 32;
         for (int r = 0; r < 4; r++) {
-          tl[r].notify = 0; tl[r].size = 32u;
-          tl[r].eal = (uint32_t)(ty_ea + (int64_t)r * ls_phdr.cur_ls[0]);
-          tl[4 + r].notify = 0; tl[4 + r].size = 16u;
-          tl[4 + r].eal = (uint32_t)(tcb_ea + (int64_t)r * ls_phdr.cur_ls[1]);
-          tl[8 + r].notify = 0; tl[8 + r].size = 16u;
-          tl[8 + r].eal = (uint32_t)(tcr_ea + (int64_t)r * ls_phdr.cur_ls[1]);
+          for (int m = 0; m < count; m++) {
+            const vec_uchar16 *sp = (const vec_uchar16 *)(const void *)&ls_top4_put[buf_idx][m][r * 16];
+            *(vec_uchar16 *)(t4y + r * yb + m * 16) = spu_shuffle(sp[0], sp[1], pk);
+          }
+          for (int m = 0; m < count; m += 2) {
+            if (m + 1 < count) {
+              *(vec_uchar16 *)(t4cb + r * cs + m * 8) =
+                spu_shuffle((vec_uchar16)(*(const vec_ushort8 *)&ls_top4_put[buf_idx][m][64 + r * 8]),
+                            (vec_uchar16)(*(const vec_ushort8 *)&ls_top4_put[buf_idx][m + 1][64 + r * 8]), pk);
+              *(vec_uchar16 *)(t4cr + r * cs + m * 8) =
+                spu_shuffle((vec_uchar16)(*(const vec_ushort8 *)&ls_top4_put[buf_idx][m][96 + r * 8]),
+                            (vec_uchar16)(*(const vec_ushort8 *)&ls_top4_put[buf_idx][m + 1][96 + r * 8]), pk);
+            } else {
+              uint8_t *dc = (count == 3) ? (t4cb + 4 * 16 + r * 16) : (t4cb + r * 16);
+              uint8_t *dr = (count == 3) ? (t4cr + 4 * 16 + r * 16) : (t4cr + r * 16);
+              vec_uchar16 vc = spu_shuffle((vec_uchar16)(*(const vec_ushort8 *)&ls_top4_put[buf_idx][m][64 + r * 8]),
+                                           (vec_uchar16)(*(const vec_ushort8 *)&ls_top4_put[buf_idx][m][64 + r * 8]), pk);
+              vec_uchar16 vr = spu_shuffle((vec_uchar16)(*(const vec_ushort8 *)&ls_top4_put[buf_idx][m][96 + r * 8]),
+                                           (vec_uchar16)(*(const vec_ushort8 *)&ls_top4_put[buf_idx][m][96 + r * 8]), pk);
+              memcpy(dc, &vc, 8u);
+              memcpy(dr, &vr, 8u);
+            }
+          }
         }
-        mfc_putl(ls_top4_put[buf_idx][m], ty_ea, tl, 12u * sizeof(mfc_list_element_t), tag, 0, 0);
+        uint64_t ty_ea  = ls_phdr.cur_data_ea[0] + (int64_t)(mb_y * 16 - 4) * ls_phdr.cur_ls[0] + (uint32_t)(x_start * 16);
+        uint64_t tcb_ea = ls_phdr.cur_data_ea[1] + (int64_t)(mb_y * 8 - 4)  * ls_phdr.cur_ls[1] + (uint32_t)(x_start * 8);
+        uint64_t tcr_ea = ls_phdr.cur_data_ea[2] + (int64_t)(mb_y * 8 - 4)  * ls_phdr.cur_ls[1] + (uint32_t)(x_start * 8);
+        mfc_list_element_t *tl = ls_top4_lst[buf_idx][0];
+        for (int r = 0; r < 4; r++) {
+          tl[r].notify = 0; tl[r].size = (uint32_t)yb;
+          tl[r].eal = (uint32_t)(ty_ea + (int64_t)r * ls_phdr.cur_ls[0]);
+        }
+        mfc_putl(t4y, ty_ea, tl, 4u * sizeof(mfc_list_element_t), tag, 0, 0);
+        pix_put_rows8_c(t4cb, tcb_ea, ls_phdr.cur_ls[1], 4, count, ls_top4_lst[buf_idx][1], tag);
+        pix_put_rows8_c(t4cr, tcr_ea, ls_phdr.cur_ls[1], 4, count, ls_top4_lst[buf_idx][2], tag);
+      }
+    } else {
+      uint64_t y_ea0  = ls_phdr.cur_data_ea[0] + (int64_t)(mb_y * 16) * ls_phdr.cur_ls[0] + (uint32_t)(x_start * 32);
+      uint64_t cb_ea0 = ls_phdr.cur_data_ea[1] + (int64_t)(mb_y * 8)  * ls_phdr.cur_ls[1] + (uint32_t)(x_start * 16);
+      uint64_t cr_ea0 = ls_phdr.cur_data_ea[2] + (int64_t)(mb_y * 8)  * ls_phdr.cur_ls[1] + (uint32_t)(x_start * 16);
+
+      for (int m = 0; m < count; m++) {
+        mfc_list_element_t *ly = &ls_put_lst[buf_idx][m][0];
+        mfc_list_element_t *lc = &ls_put_lst[buf_idx][m][16];
+        mfc_list_element_t *lr = &ls_put_lst[buf_idx][m][24];
+        for (int r = 0; r < 16; r++) {
+          ly[r].notify = 0; ly[r].size = 32u;
+          ly[r].eal = (uint32_t)(y_ea0 + (uint32_t)m * 32u + (int64_t)r * ls_phdr.cur_ls[0]);
+        }
+        mfc_putl(ls_out[buf_idx][m].y, y_ea0 + (uint32_t)m * 32u,
+                 ly, 16u * sizeof(mfc_list_element_t), tag, 0, 0);
+
+        for (int r = 0; r < 8; r++) {
+          lc[r].notify = 0; lc[r].size = 16u;
+          lc[r].eal = (uint32_t)(cb_ea0 + (uint32_t)m * 16u + (int64_t)r * ls_phdr.cur_ls[1]);
+        }
+        mfc_putl(ls_out[buf_idx][m].cb, cb_ea0 + (uint32_t)m * 16u,
+                 lc, 8u * sizeof(mfc_list_element_t), tag, 0, 0);
+
+        for (int r = 0; r < 8; r++) {
+          lr[r].notify = 0; lr[r].size = 16u;
+          lr[r].eal = (uint32_t)(cr_ea0 + (uint32_t)m * 16u + (int64_t)r * ls_phdr.cur_ls[1]);
+        }
+        mfc_putl(ls_out[buf_idx][m].cr, cr_ea0 + (uint32_t)m * 16u,
+                 lr, 8u * sizeof(mfc_list_element_t), tag, 0, 0);
+
+        if (has_top4) {
+          mfc_list_element_t *tl = ls_top4_lst[buf_idx][m];
+          uint64_t ty_ea  = ls_phdr.cur_data_ea[0] + (int64_t)(mb_y * 16 - 4) * ls_phdr.cur_ls[0] + (uint32_t)((x_start + m) * 32);
+          uint64_t tcb_ea = ls_phdr.cur_data_ea[1] + (int64_t)(mb_y * 8 - 4)  * ls_phdr.cur_ls[1] + (uint32_t)((x_start + m) * 16);
+          uint64_t tcr_ea = ls_phdr.cur_data_ea[2] + (int64_t)(mb_y * 8 - 4)  * ls_phdr.cur_ls[1] + (uint32_t)((x_start + m) * 16);
+          for (int r = 0; r < 4; r++) {
+            tl[r].notify = 0; tl[r].size = 32u;
+            tl[r].eal = (uint32_t)(ty_ea + (int64_t)r * ls_phdr.cur_ls[0]);
+            tl[4 + r].notify = 0; tl[4 + r].size = 16u;
+            tl[4 + r].eal = (uint32_t)(tcb_ea + (int64_t)r * ls_phdr.cur_ls[1]);
+            tl[8 + r].notify = 0; tl[8 + r].size = 16u;
+            tl[8 + r].eal = (uint32_t)(tcr_ea + (int64_t)r * ls_phdr.cur_ls[1]);
+          }
+          mfc_putl(ls_top4_put[buf_idx][m], ty_ea, tl, 12u * sizeof(mfc_list_element_t), tag, 0, 0);
+        }
       }
     }
 
@@ -1501,9 +1634,29 @@ static uint32_t pix_unpack_pcm_10(const uint8_t *src, uint16_t *y_dst, int ys,
   return 0u;
 }
 
+static uint32_t pix_unpack_pcm_8(const uint8_t *src, uint16_t *y_dst, int ys,
+                                 uint16_t *cb_dst, uint16_t *cr_dst, int cs)
+{
+  for (int r = 0; r < 16; r++)
+    for (int x = 0; x < 16; x++)
+      y_dst[r * ys + x] = (uint16_t)src[r * 16 + x];
+  for (int r = 0; r < 8; r++) {
+    for (int x = 0; x < 8; x++) {
+      cb_dst[r * cs + x] = (uint16_t)src[256 + r * 8 + x];
+      cr_dst[r * cs + x] = (uint16_t)src[320 + r * 8 + x];
+    }
+  }
+  return 0u;
+}
+
 uint32_t h264_spu_pix_rows(const h264_spu_job_t *j)
 {
   spu_dma_get_sync(&ls_phdr, j->hdr_ea, sizeof(ls_phdr), PIX_TAG_META);
+  g_bd_shift = (ls_phdr.bit_depth == 8) ? 0 : 2;
+  g_max_px   = (ls_phdr.bit_depth == 8) ? 255 : 1023;
+  g_mid_px   = (ls_phdr.bit_depth == 8) ? 128 : 512;
+  g_vmax_i4  = spu_splats(g_max_px);
+  g_vmax_s8  = spu_splats((int16_t)g_max_px);
   pix_init_dequant();
 
   const int mb_w = ls_phdr.mb_w;
@@ -1607,8 +1760,12 @@ uint32_t h264_spu_pix_rows(const h264_spu_job_t *j)
         ls_mbi_cur.nz   = 0xFFFFu;
         ls_mbi_cur.ff_mb_type = FF_MB_TYPE_INTRA_PCM;
         pix_clear_motion(&ls_mbi_cur);
-        pix_unpack_pcm_10((const uint8_t *)blk.pcm, mb_y_dst, H264_LS_STRIDE_Y,
-                          mb_cb_dst, mb_cr_dst, H264_LS_STRIDE_C);
+        if (g_bd_shift == 0)
+          pix_unpack_pcm_8((const uint8_t *)blk.pcm, mb_y_dst, H264_LS_STRIDE_Y,
+                           mb_cb_dst, mb_cr_dst, H264_LS_STRIDE_C);
+        else
+          pix_unpack_pcm_10((const uint8_t *)blk.pcm, mb_y_dst, H264_LS_STRIDE_Y,
+                            mb_cb_dst, mb_cr_dst, H264_LS_STRIDE_C);
       } else if (mbt >= 100) {
         /* INTRA MB */
         int it = mbt - 100;
@@ -1831,21 +1988,40 @@ uint32_t h264_spu_pix_rows(const h264_spu_job_t *j)
             smx0 = mx & 3; smy0 = my & 3;
             int pad_r = smx0 ? 3 : 0, pad_b = smy0 ? 3 : 0;
             int pad_l = smx0 ? 2 : 0, pad_t = smy0 ? 2 : 0;
-            start_fetch_patch_u16(&py0, &ls_ref_dma_y[0][0][0], &ls_ref_y[0][0][0], H264_REF_Y_STRIDE,
-                                  ls_get_lst_y[0], TAG_REF_Y0,
-                                  ls_phdr.ref_ea[0][pt->ref[0]][0], ls_phdr.ref_ls[0],
-                                  pw, ph, fmx - pad_l, fmy - pad_t, w + pad_l + pad_r, h + pad_t + pad_b,
-                                  pad_l, pad_t);
             int cmx = mx >> 3, cmy = my >> 3;
             cfx0 = mx & 7; cfy0 = my & 7;
-            start_fetch_patch_u16(&pcb0, &ls_ref_dma_c[0][0][0][0], &ls_ref_c[0][0][0][0], H264_REF_C_STRIDE,
-                                  ls_get_lst_c[0][0], TAG_REF_C0,
-                                  ls_phdr.ref_ea[0][pt->ref[0]][1], ls_phdr.ref_ls[1],
-                                  cw, ch, cmx, cmy, cw_p + (cfx0 ? 1 : 0), ch_p + (cfy0 ? 1 : 0), 0, 0);
-            start_fetch_patch_u16(&pcr0, &ls_ref_dma_c[0][1][0][0], &ls_ref_c[0][1][0][0], H264_REF_C_STRIDE,
-                                  ls_get_lst_c[0][1], TAG_REF_C0,
-                                  ls_phdr.ref_ea[0][pt->ref[0]][2], ls_phdr.ref_ls[1],
-                                  cw, ch, cmx, cmy, cw_p + (cfx0 ? 1 : 0), ch_p + (cfy0 ? 1 : 0), 0, 0);
+            if (g_bd_shift == 0) {
+              start_fetch_patch_u8(&py0, (uint8_t *)&ls_ref_dma_y[0][0][0], sizeof(ls_ref_dma_y[0]),
+                                   &ls_ref_y[0][0][0], H264_REF_Y_STRIDE,
+                                   ls_get_lst_y[0], TAG_REF_Y0,
+                                   ls_phdr.ref_ea[0][pt->ref[0]][0], ls_phdr.ref_ls[0],
+                                   pw, ph, fmx - pad_l, fmy - pad_t, w + pad_l + pad_r, h + pad_t + pad_b,
+                                   pad_l, pad_t);
+              start_fetch_patch_u8(&pcb0, (uint8_t *)&ls_ref_dma_c[0][0][0][0], sizeof(ls_ref_dma_c[0][0]),
+                                   &ls_ref_c[0][0][0][0], H264_REF_C_STRIDE,
+                                   ls_get_lst_c[0][0], TAG_REF_C0,
+                                   ls_phdr.ref_ea[0][pt->ref[0]][1], ls_phdr.ref_ls[1],
+                                   cw, ch, cmx, cmy, cw_p + (cfx0 ? 1 : 0), ch_p + (cfy0 ? 1 : 0), 0, 0);
+              start_fetch_patch_u8(&pcr0, (uint8_t *)&ls_ref_dma_c[0][1][0][0], sizeof(ls_ref_dma_c[0][1]),
+                                   &ls_ref_c[0][1][0][0], H264_REF_C_STRIDE,
+                                   ls_get_lst_c[0][1], TAG_REF_C0,
+                                   ls_phdr.ref_ea[0][pt->ref[0]][2], ls_phdr.ref_ls[1],
+                                   cw, ch, cmx, cmy, cw_p + (cfx0 ? 1 : 0), ch_p + (cfy0 ? 1 : 0), 0, 0);
+            } else {
+              start_fetch_patch_u16(&py0, &ls_ref_dma_y[0][0][0], &ls_ref_y[0][0][0], H264_REF_Y_STRIDE,
+                                    ls_get_lst_y[0], TAG_REF_Y0,
+                                    ls_phdr.ref_ea[0][pt->ref[0]][0], ls_phdr.ref_ls[0],
+                                    pw, ph, fmx - pad_l, fmy - pad_t, w + pad_l + pad_r, h + pad_t + pad_b,
+                                    pad_l, pad_t);
+              start_fetch_patch_u16(&pcb0, &ls_ref_dma_c[0][0][0][0], &ls_ref_c[0][0][0][0], H264_REF_C_STRIDE,
+                                    ls_get_lst_c[0][0], TAG_REF_C0,
+                                    ls_phdr.ref_ea[0][pt->ref[0]][1], ls_phdr.ref_ls[1],
+                                    cw, ch, cmx, cmy, cw_p + (cfx0 ? 1 : 0), ch_p + (cfy0 ? 1 : 0), 0, 0);
+              start_fetch_patch_u16(&pcr0, &ls_ref_dma_c[0][1][0][0], &ls_ref_c[0][1][0][0], H264_REF_C_STRIDE,
+                                    ls_get_lst_c[0][1], TAG_REF_C0,
+                                    ls_phdr.ref_ea[0][pt->ref[0]][2], ls_phdr.ref_ls[1],
+                                    cw, ch, cmx, cmy, cw_p + (cfx0 ? 1 : 0), ch_p + (cfy0 ? 1 : 0), 0, 0);
+            }
           }
           if (has_l1) {
             int mx = mb_x * 64 + x0 * 4 + pt->mv[1][0];
@@ -1854,27 +2030,50 @@ uint32_t h264_spu_pix_rows(const h264_spu_job_t *j)
             smx1 = mx & 3; smy1 = my & 3;
             int pad_r = smx1 ? 3 : 0, pad_b = smy1 ? 3 : 0;
             int pad_l = smx1 ? 2 : 0, pad_t = smy1 ? 2 : 0;
-            start_fetch_patch_u16(&py1, &ls_ref_dma_y[1][0][0], &ls_ref_y[1][0][0], H264_REF_Y_STRIDE,
-                                  ls_get_lst_y[1], TAG_REF_Y1,
-                                  ls_phdr.ref_ea[1][pt->ref[1]][0], ls_phdr.ref_ls[0],
-                                  pw, ph, fmx - pad_l, fmy - pad_t, w + pad_l + pad_r, h + pad_t + pad_b,
-                                  pad_l, pad_t);
             int cmx = mx >> 3, cmy = my >> 3;
             cfx1 = mx & 7; cfy1 = my & 7;
-            start_fetch_patch_u16(&pcb1, &ls_ref_dma_c[1][0][0][0], &ls_ref_c[1][0][0][0], H264_REF_C_STRIDE,
-                                  ls_get_lst_c[1][0], TAG_REF_C1,
-                                  ls_phdr.ref_ea[1][pt->ref[1]][1], ls_phdr.ref_ls[1],
-                                  cw, ch, cmx, cmy, cw_p + (cfx1 ? 1 : 0), ch_p + (cfy1 ? 1 : 0), 0, 0);
-            start_fetch_patch_u16(&pcr1, &ls_ref_dma_c[1][1][0][0], &ls_ref_c[1][1][0][0], H264_REF_C_STRIDE,
-                                  ls_get_lst_c[1][1], TAG_REF_C1,
-                                  ls_phdr.ref_ea[1][pt->ref[1]][2], ls_phdr.ref_ls[1],
-                                  cw, ch, cmx, cmy, cw_p + (cfx1 ? 1 : 0), ch_p + (cfy1 ? 1 : 0), 0, 0);
+            if (g_bd_shift == 0) {
+              start_fetch_patch_u8(&py1, (uint8_t *)&ls_ref_dma_y[1][0][0], sizeof(ls_ref_dma_y[1]),
+                                   &ls_ref_y[1][0][0], H264_REF_Y_STRIDE,
+                                   ls_get_lst_y[1], TAG_REF_Y1,
+                                   ls_phdr.ref_ea[1][pt->ref[1]][0], ls_phdr.ref_ls[0],
+                                   pw, ph, fmx - pad_l, fmy - pad_t, w + pad_l + pad_r, h + pad_t + pad_b,
+                                   pad_l, pad_t);
+              start_fetch_patch_u8(&pcb1, (uint8_t *)&ls_ref_dma_c[1][0][0][0], sizeof(ls_ref_dma_c[1][0]),
+                                   &ls_ref_c[1][0][0][0], H264_REF_C_STRIDE,
+                                   ls_get_lst_c[1][0], TAG_REF_C1,
+                                   ls_phdr.ref_ea[1][pt->ref[1]][1], ls_phdr.ref_ls[1],
+                                   cw, ch, cmx, cmy, cw_p + (cfx1 ? 1 : 0), ch_p + (cfy1 ? 1 : 0), 0, 0);
+              start_fetch_patch_u8(&pcr1, (uint8_t *)&ls_ref_dma_c[1][1][0][0], sizeof(ls_ref_dma_c[1][1]),
+                                   &ls_ref_c[1][1][0][0], H264_REF_C_STRIDE,
+                                   ls_get_lst_c[1][1], TAG_REF_C1,
+                                   ls_phdr.ref_ea[1][pt->ref[1]][2], ls_phdr.ref_ls[1],
+                                   cw, ch, cmx, cmy, cw_p + (cfx1 ? 1 : 0), ch_p + (cfy1 ? 1 : 0), 0, 0);
+            } else {
+              start_fetch_patch_u16(&py1, &ls_ref_dma_y[1][0][0], &ls_ref_y[1][0][0], H264_REF_Y_STRIDE,
+                                    ls_get_lst_y[1], TAG_REF_Y1,
+                                    ls_phdr.ref_ea[1][pt->ref[1]][0], ls_phdr.ref_ls[0],
+                                    pw, ph, fmx - pad_l, fmy - pad_t, w + pad_l + pad_r, h + pad_t + pad_b,
+                                    pad_l, pad_t);
+              start_fetch_patch_u16(&pcb1, &ls_ref_dma_c[1][0][0][0], &ls_ref_c[1][0][0][0], H264_REF_C_STRIDE,
+                                    ls_get_lst_c[1][0], TAG_REF_C1,
+                                    ls_phdr.ref_ea[1][pt->ref[1]][1], ls_phdr.ref_ls[1],
+                                    cw, ch, cmx, cmy, cw_p + (cfx1 ? 1 : 0), ch_p + (cfy1 ? 1 : 0), 0, 0);
+              start_fetch_patch_u16(&pcr1, &ls_ref_dma_c[1][1][0][0], &ls_ref_c[1][1][0][0], H264_REF_C_STRIDE,
+                                    ls_get_lst_c[1][1], TAG_REF_C1,
+                                    ls_phdr.ref_ea[1][pt->ref[1]][2], ls_phdr.ref_ls[1],
+                                    cw, ch, cmx, cmy, cw_p + (cfx1 ? 1 : 0), ch_p + (cfy1 ? 1 : 0), 0, 0);
+            }
           }
 
           if (has_l0) {
-            if (py0.tag >= 0) spu_dma_wait((uint32_t)py0.tag);
+            if (py0.tag >= 0) { spu_dma_wait((uint32_t)py0.tag); pix_finish_patch_u8(&py0); }
             mc_luma_qpel(dy, H264_LS_STRIDE_Y, py0.src, py0.stride, &ls_hv_tmp[0][0], w, h, smx0, smy0);
-            if (pcb0.tag >= 0 || pcr0.tag >= 0) spu_dma_wait(TAG_REF_C0);
+            if (pcb0.tag >= 0 || pcr0.tag >= 0) {
+              spu_dma_wait(TAG_REF_C0);
+              pix_finish_patch_u8(&pcb0);
+              pix_finish_patch_u8(&pcr0);
+            }
             mc_chroma_epel(dcb, H264_LS_STRIDE_C, pcb0.src, pcb0.stride, cw_p, ch_p, cfx0, cfy0);
             mc_chroma_epel(dcr, H264_LS_STRIDE_C, pcr0.src, pcr0.stride, cw_p, ch_p, cfx0, cfy0);
           }
@@ -1884,9 +2083,13 @@ uint32_t h264_spu_pix_rows(const h264_spu_job_t *j)
             uint16_t *tcr = has_l0 ? &ls_tmp_cr[0][0] : dcr;
             int tys = has_l0 ? 16 : H264_LS_STRIDE_Y;
             int tcs = has_l0 ? 8  : H264_LS_STRIDE_C;
-            if (py1.tag >= 0) spu_dma_wait((uint32_t)py1.tag);
+            if (py1.tag >= 0) { spu_dma_wait((uint32_t)py1.tag); pix_finish_patch_u8(&py1); }
             mc_luma_qpel(ty, tys, py1.src, py1.stride, &ls_hv_tmp[0][0], w, h, smx1, smy1);
-            if (pcb1.tag >= 0 || pcr1.tag >= 0) spu_dma_wait(TAG_REF_C1);
+            if (pcb1.tag >= 0 || pcr1.tag >= 0) {
+              spu_dma_wait(TAG_REF_C1);
+              pix_finish_patch_u8(&pcb1);
+              pix_finish_patch_u8(&pcr1);
+            }
             mc_chroma_epel(tcb, tcs, pcb1.src, pcb1.stride, cw_p, ch_p, cfx1, cfy1);
             mc_chroma_epel(tcr, tcs, pcr1.src, pcr1.stride, cw_p, ch_p, cfx1, cfy1);
 
@@ -2003,14 +2206,30 @@ uint32_t h264_spu_pix_rows(const h264_spu_job_t *j)
           int cslot = mb_x & 1;
           spu_dma_wait(cslot ? PIX_TAG_DBK1 : PIX_TAG_DBK);
           top4_inf[cslot] = 0;
-          const uint16_t *t4 = ls_top4_get[cslot];
-          for (int r = 0; r < 4; r++) {
-            const vec_ushort8 *sy = (const vec_ushort8 *)&t4[r * 16];
-            vec_ushort8 *dy = (vec_ushort8 *)&ls_deb_y[r][8];
-            dy[0] = sy[0];
-            dy[1] = sy[1];
-            *(vec_ushort8 *)&ls_deb_cb[r][8] = *(const vec_ushort8 *)&t4[64 + r * 8];
-            *(vec_ushort8 *)&ls_deb_cr[r][8] = *(const vec_ushort8 *)&t4[96 + r * 8];
+          if (g_bd_shift == 0) {
+            const vec_uchar16 u_lo = { 0x80,0, 0x80,1, 0x80,2, 0x80,3, 0x80,4, 0x80,5, 0x80,6, 0x80,7 };
+            const vec_uchar16 u_hi = { 0x80,8, 0x80,9, 0x80,10,0x80,11,0x80,12,0x80,13,0x80,14,0x80,15 };
+            const vec_uchar16 cpat = (mb_x & 1) ? u_hi : u_lo;
+            for (int r = 0; r < 4; r++) {
+              vec_uchar16 vy = *(const vec_uchar16 *)(const void *)ls_top4_get8[cslot][r];
+              vec_uchar16 vc = *(const vec_uchar16 *)(const void *)ls_top4_get8[cslot][4 + r];
+              vec_uchar16 vr = *(const vec_uchar16 *)(const void *)ls_top4_get8[cslot][8 + r];
+              vec_ushort8 *dy = (vec_ushort8 *)&ls_deb_y[r][8];
+              dy[0] = (vec_ushort8)spu_shuffle(vy, vy, u_lo);
+              dy[1] = (vec_ushort8)spu_shuffle(vy, vy, u_hi);
+              *(vec_ushort8 *)&ls_deb_cb[r][8] = (vec_ushort8)spu_shuffle(vc, vc, cpat);
+              *(vec_ushort8 *)&ls_deb_cr[r][8] = (vec_ushort8)spu_shuffle(vr, vr, cpat);
+            }
+          } else {
+            const uint16_t *t4 = ls_top4_get[cslot];
+            for (int r = 0; r < 4; r++) {
+              const vec_ushort8 *sy = (const vec_ushort8 *)&t4[r * 16];
+              vec_ushort8 *dy = (vec_ushort8 *)&ls_deb_y[r][8];
+              dy[0] = sy[0];
+              dy[1] = sy[1];
+              *(vec_ushort8 *)&ls_deb_cb[r][8] = *(const vec_ushort8 *)&t4[64 + r * 8];
+              *(vec_ushort8 *)&ls_deb_cr[r][8] = *(const vec_ushort8 *)&t4[96 + r * 8];
+            }
           }
         }
         pix_deblock_mb(mb_x, mb_y);

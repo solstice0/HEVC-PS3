@@ -1566,10 +1566,10 @@ video_ps3_vdec_codec_create(media_codec_t *mc, const media_codec_params_t *mcp,
 	}
 
 	if(too_big_refframes) {
-	  notify_add(mp->mp_prop_notifications, NOTIFY_WARNING, NULL, 10,
-		     _("Cell-h264: %d Ref-frames for %d content is incompatible with PS3 HW decoder. Disabling acceleration"), too_big_refframes,
-                     mb_height * 16);
-	  return -1;
+	  TRACE(TRACE_INFO, "VDEC",
+		"Cell-h264: %d ref-frames for %d content exceeds PS3 HW decoder; handing off to SPU decoder",
+		too_big_refframes, mb_height * 16);
+	  return 1;
 	}
       }
     }

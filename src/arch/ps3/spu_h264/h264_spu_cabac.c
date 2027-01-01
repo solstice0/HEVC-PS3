@@ -1140,7 +1140,7 @@ uint32_t h264_spu_cabac_run(uint64_t job_ea)
       (p->slice_type != H264_CABAC_SLICE_I &&
        p->slice_type != H264_CABAC_SLICE_P &&
        p->slice_type != H264_CABAC_SLICE_B) ||
-      p->bit_depth != 10 || (p->data_ea & 15u) || (p->ring_ea & 127u) ||
+      (p->bit_depth != 8 && p->bit_depth != 10) || (p->data_ea & 15u) || (p->ring_ea & 127u) ||
       (p->ctrl_ea & 127u) || (p->dma_bytes & 15u) || p->dma_bytes == 0u ||
       p->ring_bytes < 16384u || (p->ring_bytes & (p->ring_bytes - 1u))) {
     return H264_CABAC_ERR_BAD_JOB;

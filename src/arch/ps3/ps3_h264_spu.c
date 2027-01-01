@@ -426,7 +426,7 @@ int ps3_h264_spu_decode_slice(ps3_h264_spu_pool_t *pool,
 }
 
 void ps3_h264_spu_pack_rsx(ps3_h264_spu_pool_t *pool,
-                           uint32_t width, uint32_t height,
+                           uint32_t width, uint32_t height, uint32_t bit_depth,
                            uint8_t *const src_data[3], const int32_t src_linesize[3],
                            uint8_t *const dst_data[3], const int32_t dst_pitch[3])
 {
@@ -450,7 +450,7 @@ void ps3_h264_spu_pack_rsx(ps3_h264_spu_pool_t *pool,
     j->cmd       = H264_SPU_CMD_PACK_RSX;
     j->width     = width;
     j->height    = height;
-    j->bit_depth = 10;
+    j->bit_depth = bit_depth;
     j->row_start = ((uint32_t)i * pairs / (uint32_t)n_spes) << 1;
     j->row_end   = (i == n_spes - 1) ? height
                    : (((uint32_t)(i + 1) * pairs / (uint32_t)n_spes) << 1);

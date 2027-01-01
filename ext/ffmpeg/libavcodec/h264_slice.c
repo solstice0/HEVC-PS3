@@ -2641,7 +2641,8 @@ static int decode_slice(struct AVCodecContext *avctx, void *arg)
              sl->slice_type_nos == AV_PICTURE_TYPE_P ||
              sl->slice_type_nos == AV_PICTURE_TYPE_B) &&
             h->ps.sps && h->ps.pps &&
-            h->ps.sps->bit_depth_luma == 10 && h->ps.sps->chroma_format_idc == 1 &&
+            (h->ps.sps->bit_depth_luma == 8 || h->ps.sps->bit_depth_luma == 10) &&
+            h->ps.sps->chroma_format_idc == 1 &&
             !sl->is_complex && !h->ps.sps->transform_bypass &&
             !FRAME_MBAFF(h) && h->picture_structure == PICT_FRAME &&
             h->nb_slice_ctx_queued == 1 && sl->mb_x == 0 && sl->mb_y == 0 &&
@@ -2702,7 +2703,7 @@ static int decode_slice(struct AVCodecContext *avctx, void *arg)
                 fdesc.mb_h                 = h->mb_height;
                 fdesc.width                = h->mb_width * 16;
                 fdesc.height               = h->mb_height * 16;
-                fdesc.bit_depth            = 10;
+                fdesc.bit_depth            = h->ps.sps->bit_depth_luma;
                 fdesc.num_ref[0]           = (sl->list_count > 0) ? (int)sl->ref_count[0] : 0;
                 fdesc.num_ref[1]           = (sl->list_count > 1) ? (int)sl->ref_count[1] : 0;
                 fdesc.direct_spatial       = sl->direct_spatial_mv_pred;
