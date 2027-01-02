@@ -483,6 +483,7 @@ fa_lavf_load_meta(metadata_t *md, AVFormatContext *fctx,
   int has_video = 0;
   int has_audio = 0;
   int has_attached_pic = 0;
+  AVDictionary *audio_meta = NULL;
 
   md->md_artist = libav_metadata_rstr(fctx->metadata, "artist") ?:
     libav_metadata_rstr(fctx->metadata, "author");
@@ -498,8 +499,11 @@ fa_lavf_load_meta(metadata_t *md, AVFormatContext *fctx,
     AVStream *stream = fctx->streams[i];
     AVCodecParameters *par = stream->codecpar;
 
-    if(par->codec_type == AVMEDIA_TYPE_AUDIO)
+    if(par->codec_type == AVMEDIA_TYPE_AUDIO) {
       has_audio = 1;
+      if(audio_meta == NULL && stream->metadata != NULL)
+        audio_meta = stream->metadata;
+    }
 
     if(par->codec_type == AVMEDIA_TYPE_VIDEO) {
       if(stream->disposition & AV_DISPOSITION_ATTACHED_PIC) {
@@ -530,9 +534,23 @@ fa_lavf_load_meta(metadata_t *md, AVFormatContext *fctx,
   if(has_audio && !has_video) {
     md->md_contenttype = CONTENT_AUDIO;
 
-    md->md_title = libav_metadata_rstr(fctx->metadata, "title");
-    md->md_track = libav_metadata_int(fctx->metadata, "track",
-                                      filename ? atoi(filename) : 0);
+    /* Ogg/Opus/Vorbis store Vorbis comment tags on the audio stream rather
+     * than container metadata (fctx->metadata), so fall back to audio_meta. */
+    if(md->md_artist == NULL)
+      md->md_artist = libav_metadata_rstr(audio_meta, "artist") ?:
+        libav_metadata_rstr(audio_meta, "author");
+
+    if(md->md_album == NULL)
+      md->md_album = libav_metadata_rstr(audio_meta, "album");
+
+    md->md_title = libav_metadata_rstr(fctx->metadata, "title") ?:
+      libav_metadata_rstr(audio_meta, "title");
+
+    int def_track = filename ? atoi(filename) : 0;
+    int track = libav_metadata_int(fctx->metadata, "track", -1);
+    if(track < 0)
+      track = libav_metadata_int(audio_meta, "track", def_track);
+    md->md_track = track;
 
     return;
   }
